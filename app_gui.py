@@ -15,9 +15,10 @@ import time
 from datetime import datetime, timedelta
 
 try:
-    from PySide6.QtCore import QObject, QTimer, Signal, Qt
+    from PySide6.QtCore import QObject, QSize, QTimer, Signal, Qt
     from PySide6.QtGui import QColor, QPixmap
     from PySide6.QtWidgets import (
+        QAbstractItemView,
         QApplication,
         QCheckBox,
         QComboBox,
@@ -27,15 +28,20 @@ try:
         QFileDialog,
         QGridLayout,
         QHBoxLayout,
+        QHeaderView,
         QLabel,
+        QListView,
         QMainWindow,
         QMessageBox,
         QPlainTextEdit,
         QPushButton,
         QScrollArea,
+        QSizePolicy,
         QSplashScreen,
         QSpinBox,
+        QStyledItemDelegate,
         QStyle,
+        QTableWidget,
         QTableWidgetItem,
         QTabWidget,
         QVBoxLayout,
@@ -339,6 +345,8 @@ class MainWindow(QMainWindow):
         self._playground_preview_active_channel_index: int = 0
         self._playground_markers_by_path: dict[str, list[int]] = {}
         self._playground_warning_markers_by_path: dict[str, dict[str, list[int]]] = {}
+        self._playground_user_marker_details_by_path: dict[str, dict[int, dict[str, str]]] = {}
+        self._playground_detected_marker_reviews_by_path: dict[str, dict[str, dict[int, dict[str, str]]]] = {}
         self._playground_baseline_profiles_by_path: dict[str, dict] = {}
         self._playground_marker_flash_phase = False
         self._playground_display_peak_dbfs = -120.0
@@ -910,6 +918,8 @@ class MainWindow(QMainWindow):
             self._playground_loaded_files = []
             self._playground_markers_by_path = {}
             self._playground_warning_markers_by_path = {}
+            self._playground_user_marker_details_by_path = {}
+            self._playground_detected_marker_reviews_by_path = {}
             self._playground_baseline_profiles_by_path = {}
             self._sync_playground_progress_for_loaded(None)
             self.update_playground_controls()
@@ -921,6 +931,8 @@ class MainWindow(QMainWindow):
         self._playground_audio_file = loaded_files[0]
         self._playground_markers_by_path = {}
         self._playground_warning_markers_by_path = {}
+        self._playground_user_marker_details_by_path = {}
+        self._playground_detected_marker_reviews_by_path = {}
         self._playground_baseline_profiles_by_path = {}
         for loaded in loaded_files:
             marker_payload = load_marker_sidecar_payload(loaded.path)
@@ -929,6 +941,14 @@ class MainWindow(QMainWindow):
                 loaded.path,
                 standard_markers_ms=list(marker_payload.get("detected_standard_ms", [])),
                 fast_markers_ms=list(marker_payload.get("detected_fast_ms", [])),
+            )
+            self._set_playground_user_marker_details(
+                loaded.path,
+                details_by_marker_ms=dict(marker_payload.get("user_marker_details", {})),
+            )
+            self._set_playground_detected_marker_reviews(
+                loaded.path,
+                reviews_by_mode=dict(marker_payload.get("detected_marker_reviews", {})),
             )
             baseline_payload = load_baseline_sidecar(loaded.path)
             if baseline_payload is not None:
@@ -1077,6 +1097,58 @@ class MainWindow(QMainWindow):
             return [], []
         return list(payload.get("standard", [])), list(payload.get("fast", []))
 
+    def _playground_current_user_marker_details(self) -> dict[int, dict[str, str]]:
+        marker_path = self._playground_marker_context_path()
+        if marker_path is None:
+            return {}
+        payload = self._playground_user_marker_details_by_path.get(marker_path, {})
+        if not isinstance(payload, dict):
+            return {}
+        normalized: dict[int, dict[str, str]] = {}
+        for marker_ms, detail in payload.items():
+            try:
+                marker_int = int(marker_ms)
+            except Exception:
+                continue
+            if marker_int < 0 or not isinstance(detail, dict):
+                continue
+            normalized[marker_int] = {
+                "severity": str(detail.get("severity", "")).strip(),
+                "type": str(detail.get("type", "")).strip(),
+                "shape": str(detail.get("shape", "")).strip(),
+                "notes": str(detail.get("notes", "")).strip(),
+            }
+        return normalized
+
+    def _playground_current_detected_marker_reviews(self) -> dict[str, dict[int, dict[str, str]]]:
+        marker_path = self._playground_marker_context_path()
+        if marker_path is None:
+            return {"standard": {}, "fast": {}}
+        payload = self._playground_detected_marker_reviews_by_path.get(marker_path, {})
+        if not isinstance(payload, dict):
+            return {"standard": {}, "fast": {}}
+
+        normalized: dict[str, dict[int, dict[str, str]]] = {"standard": {}, "fast": {}}
+        for mode_key in ("standard", "fast"):
+            mode_payload = payload.get(mode_key, {})
+            if not isinstance(mode_payload, dict):
+                continue
+            for marker_ms, detail in mode_payload.items():
+                try:
+                    marker_int = int(marker_ms)
+                except Exception:
+                    continue
+                if marker_int < 0 or not isinstance(detail, dict):
+                    continue
+                normalized[mode_key][marker_int] = {
+                    "review": str(detail.get("review", "")).strip(),
+                    "severity": str(detail.get("severity", "")).strip(),
+                    "type": str(detail.get("type", "")).strip(),
+                    "shape": str(detail.get("shape", "")).strip(),
+                    "notes": str(detail.get("notes", "")).strip(),
+                }
+        return normalized
+
     def _playground_batch_mode(self) -> bool:
         return len(self._playground_loaded_files) > 1
 
@@ -1097,10 +1169,46 @@ class MainWindow(QMainWindow):
     def _set_playground_markers(self, path: str, markers_ms: list[int]) -> None:
         cleaned = sorted({max(0, int(round(v))) for v in markers_ms})
         self._playground_markers_by_path[path] = cleaned
+        existing_details = self._playground_user_marker_details_by_path.get(path, {})
+        if isinstance(existing_details, dict):
+            allowed = set(cleaned)
+            filtered_details: dict[int, dict[str, str]] = {}
+            for marker_ms, detail in existing_details.items():
+                try:
+                    marker_int = int(marker_ms)
+                except Exception:
+                    continue
+                if marker_int in allowed and isinstance(detail, dict):
+                    filtered_details[marker_int] = detail
+            self._playground_user_marker_details_by_path[path] = filtered_details
         marker_path = self._playground_marker_context_path()
         if marker_path is not None and marker_path == path and not self._playground_batch_mode():
             self.playground_progress.set_markers_ms(cleaned)
         self.update_playground_marker_status()
+
+    def _set_playground_user_marker_details(
+        self,
+        path: str,
+        *,
+        details_by_marker_ms: dict[int, dict[str, str]],
+    ) -> None:
+        markers_for_path = set(self._playground_markers_by_path.get(path, []))
+        cleaned: dict[int, dict[str, str]] = {}
+        if isinstance(details_by_marker_ms, dict):
+            for marker_ms, detail in details_by_marker_ms.items():
+                try:
+                    marker_int = int(marker_ms)
+                except Exception:
+                    continue
+                if marker_int not in markers_for_path or not isinstance(detail, dict):
+                    continue
+                cleaned[marker_int] = {
+                    "severity": str(detail.get("severity", "")).strip(),
+                    "type": str(detail.get("type", "")).strip(),
+                    "shape": str(detail.get("shape", "")).strip(),
+                    "notes": str(detail.get("notes", "")).strip(),
+                }
+        self._playground_user_marker_details_by_path[path] = cleaned
 
     def _set_playground_warning_markers(
         self,
@@ -1115,12 +1223,71 @@ class MainWindow(QMainWindow):
             "standard": standard_cleaned,
             "fast": fast_cleaned,
         }
+        existing_reviews = self._playground_detected_marker_reviews_by_path.get(path, {})
+        if isinstance(existing_reviews, dict):
+            standard_allowed = set(standard_cleaned)
+            fast_allowed = set(fast_cleaned)
+            standard_existing = existing_reviews.get("standard", {})
+            fast_existing = existing_reviews.get("fast", {})
+            filtered_standard: dict[int, dict[str, str]] = {}
+            filtered_fast: dict[int, dict[str, str]] = {}
+            if isinstance(standard_existing, dict):
+                for marker_ms, detail in standard_existing.items():
+                    try:
+                        marker_int = int(marker_ms)
+                    except Exception:
+                        continue
+                    if marker_int in standard_allowed and isinstance(detail, dict):
+                        filtered_standard[marker_int] = detail
+            if isinstance(fast_existing, dict):
+                for marker_ms, detail in fast_existing.items():
+                    try:
+                        marker_int = int(marker_ms)
+                    except Exception:
+                        continue
+                    if marker_int in fast_allowed and isinstance(detail, dict):
+                        filtered_fast[marker_int] = detail
+            self._playground_detected_marker_reviews_by_path[path] = {
+                "standard": filtered_standard,
+                "fast": filtered_fast,
+            }
         marker_path = self._playground_marker_context_path()
         if marker_path is not None and marker_path == path and not self._playground_batch_mode():
             self.playground_progress.set_detection_markers_ms(
                 standard_markers_ms=standard_cleaned,
                 fast_markers_ms=fast_cleaned,
             )
+
+    def _set_playground_detected_marker_reviews(
+        self,
+        path: str,
+        *,
+        reviews_by_mode: dict[str, dict[int, dict[str, str]]],
+    ) -> None:
+        warning_payload = self._playground_warning_markers_by_path.get(path, {})
+        standard_allowed = set(warning_payload.get("standard", [])) if isinstance(warning_payload, dict) else set()
+        fast_allowed = set(warning_payload.get("fast", [])) if isinstance(warning_payload, dict) else set()
+        cleaned = {"standard": {}, "fast": {}}
+        if isinstance(reviews_by_mode, dict):
+            for mode_key, allowed in (("standard", standard_allowed), ("fast", fast_allowed)):
+                mode_payload = reviews_by_mode.get(mode_key, {})
+                if not isinstance(mode_payload, dict):
+                    continue
+                for marker_ms, detail in mode_payload.items():
+                    try:
+                        marker_int = int(marker_ms)
+                    except Exception:
+                        continue
+                    if marker_int not in allowed or not isinstance(detail, dict):
+                        continue
+                    cleaned[mode_key][marker_int] = {
+                        "review": str(detail.get("review", "")).strip(),
+                        "severity": str(detail.get("severity", "")).strip(),
+                        "type": str(detail.get("type", "")).strip(),
+                        "shape": str(detail.get("shape", "")).strip(),
+                        "notes": str(detail.get("notes", "")).strip(),
+                    }
+        self._playground_detected_marker_reviews_by_path[path] = cleaned
 
     def _derive_playground_warning_markers(self, result) -> tuple[list[int], list[int]]:
         alert = self.settings.advanced_alert_config if isinstance(self.settings.advanced_alert_config, dict) else {}
@@ -1261,11 +1428,19 @@ class MainWindow(QMainWindow):
             return
         markers = list(self._playground_markers_by_path.get(marker_path, []))
         warning_payload = self._playground_warning_markers_by_path.get(marker_path, {})
+        user_details = self._playground_user_marker_details_by_path.get(marker_path, {})
+        detected_reviews = self._playground_detected_marker_reviews_by_path.get(
+            marker_path, {"standard": {}, "fast": {}}
+        )
         save_marker_sidecar_payload(
             loaded,
             markers_ms=markers,
             detected_standard_ms=list(warning_payload.get("standard", [])),
             detected_fast_ms=list(warning_payload.get("fast", [])),
+            user_marker_details=dict(user_details if isinstance(user_details, dict) else {}),
+            detected_marker_reviews=dict(
+                detected_reviews if isinstance(detected_reviews, dict) else {"standard": {}, "fast": {}}
+            ),
         )
 
     def add_playground_marker(self) -> None:
@@ -1313,6 +1488,322 @@ class MainWindow(QMainWindow):
         self._set_playground_markers(marker_path, [])
         self._save_playground_markers_for_loaded()
         self.append_console(f"Playground markers cleared for {Path(loaded.path).name}")
+
+    def open_playground_marker_manager(self) -> None:
+        if self._playground_batch_mode():
+            QMessageBox.information(
+                self,
+                "Marker manager",
+                "Marker manager is available only when a single WAV file is loaded.",
+            )
+            return
+        marker_path = self._playground_marker_context_path()
+        if marker_path is None:
+            QMessageBox.information(self, "Marker manager", "Load a WAV file first.")
+            return
+        loaded = self._playground_find_loaded_by_path(marker_path)
+        if loaded is None:
+            QMessageBox.information(self, "Marker manager", "No active loaded WAV context.")
+            return
+
+        user_markers = sorted(set(self._playground_markers_by_path.get(marker_path, [])))
+        warning_payload = self._playground_warning_markers_by_path.get(marker_path, {})
+        detected_standard = sorted(set(warning_payload.get("standard", []))) if isinstance(warning_payload, dict) else []
+        detected_fast = sorted(set(warning_payload.get("fast", []))) if isinstance(warning_payload, dict) else []
+        user_details = dict(self._playground_user_marker_details_by_path.get(marker_path, {}))
+        detected_reviews = dict(
+            self._playground_detected_marker_reviews_by_path.get(marker_path, {"standard": {}, "fast": {}})
+        )
+        detected_standard_reviews = dict(detected_reviews.get("standard", {})) if isinstance(detected_reviews, dict) else {}
+        detected_fast_reviews = dict(detected_reviews.get("fast", {})) if isinstance(detected_reviews, dict) else {}
+
+        entries: list[dict[str, object]] = []
+        for marker_ms in user_markers:
+            entries.append(
+                {
+                    "source_kind": "user",
+                    "source_label": "User",
+                    "mode": "user",
+                    "marker_ms": int(marker_ms),
+                    "detail": dict(user_details.get(int(marker_ms), {})),
+                }
+            )
+        for marker_ms in detected_standard:
+            entries.append(
+                {
+                    "source_kind": "detected",
+                    "source_label": "Detected (standard)",
+                    "mode": "standard",
+                    "marker_ms": int(marker_ms),
+                    "detail": dict(detected_standard_reviews.get(int(marker_ms), {})),
+                }
+            )
+        for marker_ms in detected_fast:
+            entries.append(
+                {
+                    "source_kind": "detected",
+                    "source_label": "Detected (fast)",
+                    "mode": "fast",
+                    "marker_ms": int(marker_ms),
+                    "detail": dict(detected_fast_reviews.get(int(marker_ms), {})),
+                }
+            )
+
+        source_order = {"user": 0, "standard": 1, "fast": 2}
+        entries.sort(key=lambda it: (int(it["marker_ms"]), source_order.get(str(it["mode"]), 9)))
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Manage Markers - {Path(loaded.path).name}")
+        dialog.setModal(True)
+        dialog.resize(980, 520)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            QLabel(
+                "Review marker labels. Detected rows can be marked as false positives and optionally promoted to user markers."
+            )
+        )
+
+        table = QTableWidget(len(entries), 8, dialog)
+        table.setHorizontalHeaderLabels(
+            ["Source", "Time", "Severity ⓘ", "Type ⓘ", "Shape ⓘ", "Review ⓘ", "Notes", "Promote ⓘ"]
+        )
+        header_tooltips = {
+            2: "Severity for this marker: low, medium, or high impact glitch.",
+            3: "Closest glitch type: cut/drop, texture/flutter, quiet/muffled, or unsure.",
+            4: "Approximate pattern length: single, burst, or sustained.",
+            5: "Detected-marker review: confirmed, false_positive, or unsure.",
+            7: "For detected markers only: copy this marker into user markers on save.",
+        }
+        for col_idx, tooltip_text in header_tooltips.items():
+            header_item = table.horizontalHeaderItem(col_idx)
+            if header_item is not None:
+                header_item.setToolTip(tooltip_text)
+        table.verticalHeader().setVisible(False)
+        table.setAlternatingRowColors(True)
+        table.setSortingEnabled(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
+        )
+
+        severity_options = ["", "low", "medium", "high"]
+        type_options = ["", "cut/drop", "texture/flutter", "quiet/muffled", "unsure"]
+        shape_options = ["", "single", "burst", "sustained"]
+        review_options = ["", "confirmed", "false_positive", "unsure"]
+        combo_input_height = max(20, min(24, table.fontMetrics().height() + 6))
+        row_height = combo_input_height + 8
+
+        row_models: list[dict[str, object]] = []
+
+        class _CompactComboItemDelegate(QStyledItemDelegate):
+            def sizeHint(self, option, index):
+                hinted = super().sizeHint(option, index)
+                text_height = option.fontMetrics.height() + 4
+                return QSize(hinted.width(), max(18, min(22, text_height)))
+
+        def _build_combo(options: list[str], value: str) -> QComboBox:
+            combo = QComboBox()
+            combo.setStyleSheet("QComboBox { combobox-popup: 0; }")
+            popup_view = QListView(combo)
+            popup_view.setWordWrap(False)
+            popup_view.setUniformItemSizes(True)
+            popup_view.setSpacing(0)
+            popup_view.setItemDelegate(_CompactComboItemDelegate(popup_view))
+            popup_view.setStyleSheet(
+                "QListView::item { height: 19px; padding: 0px 6px; margin: 0px; }"
+            )
+            combo.setView(popup_view)
+            for opt in options:
+                combo.addItem(opt)
+            combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            combo.setFixedHeight(combo_input_height)
+            combo.setMaxVisibleItems(10)
+            idx = combo.findText(str(value or ""))
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            return combo
+
+        for row_idx, entry in enumerate(entries):
+            source_kind = str(entry.get("source_kind", "user"))
+            marker_ms = int(entry.get("marker_ms", 0))
+            detail = dict(entry.get("detail", {}))
+
+            source_item = QTableWidgetItem(str(entry.get("source_label", "")))
+            source_item.setFlags(source_item.flags() & ~Qt.ItemIsEditable)
+            table.setItem(row_idx, 0, source_item)
+
+            time_item = QTableWidgetItem(self._format_playground_time_hms_ms(marker_ms))
+            time_item.setFlags(time_item.flags() & ~Qt.ItemIsEditable)
+            time_item.setData(Qt.UserRole, marker_ms)
+            table.setItem(row_idx, 1, time_item)
+
+            severity_combo = _build_combo(severity_options, str(detail.get("severity", "")))
+            type_combo = _build_combo(type_options, str(detail.get("type", "")))
+            shape_combo = _build_combo(shape_options, str(detail.get("shape", "")))
+            review_combo = _build_combo(review_options, str(detail.get("review", "")))
+            notes_item = QTableWidgetItem(str(detail.get("notes", "")))
+            promote_check = QCheckBox()
+            promote_check.setChecked(False)
+
+            if source_kind == "user":
+                promote_check.setEnabled(False)
+            else:
+                review_combo.setEnabled(True)
+                promote_check.setEnabled(True)
+
+            table.setCellWidget(row_idx, 2, severity_combo)
+            table.setCellWidget(row_idx, 3, type_combo)
+            table.setCellWidget(row_idx, 4, shape_combo)
+            table.setCellWidget(row_idx, 5, review_combo)
+            table.setItem(row_idx, 6, notes_item)
+            table.setCellWidget(row_idx, 7, promote_check)
+
+            row_models.append(
+                {
+                    "entry": entry,
+                    "severity": severity_combo,
+                    "type": type_combo,
+                    "shape": shape_combo,
+                    "review": review_combo,
+                    "promote": promote_check,
+                }
+            )
+
+        table.resizeColumnsToContents()
+        table.setColumnWidth(0, max(150, table.columnWidth(0)))
+        table.setColumnWidth(1, max(120, table.columnWidth(1)))
+        table.setColumnWidth(2, max(120, table.columnWidth(2)))
+        table.setColumnWidth(3, max(200, table.columnWidth(3)))
+        table.setColumnWidth(4, max(120, table.columnWidth(4)))
+        table.setColumnWidth(5, max(150, table.columnWidth(5)))
+        table.setColumnWidth(6, max(220, table.columnWidth(6)))
+        table.setColumnWidth(7, max(85, table.columnWidth(7)))
+        table.setColumnWidth(0, max(120, table.columnWidth(0) - 20))
+        # Compact the four marker-input columns by 50px each.
+        table.setColumnWidth(2, max(90, table.columnWidth(2) - 50))
+        table.setColumnWidth(3, max(150, table.columnWidth(3) - 50))
+        table.setColumnWidth(4, max(90, table.columnWidth(4) - 50))
+        table.setColumnWidth(5, max(110, table.columnWidth(5) - 50))
+        header = table.horizontalHeader()
+        for fixed_col in (0, 1, 2, 3, 4, 5, 7):
+            header.setSectionResizeMode(fixed_col, QHeaderView.Fixed)
+        header.setSectionResizeMode(6, QHeaderView.Stretch)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        for row_idx in range(table.rowCount()):
+            table.setRowHeight(row_idx, row_height)
+
+        def _fit_combo_popup(
+            combo: QComboBox,
+            *,
+            min_width: int = 110,
+            max_width: int = 220,
+            extra_padding: int = 24,
+        ) -> None:
+            longest = 0
+            for idx in range(combo.count()):
+                longest = max(longest, combo.fontMetrics().horizontalAdvance(combo.itemText(idx)))
+            popup_width = max(int(min_width), int(longest + extra_padding))
+            popup_width = min(popup_width, int(max_width))
+            popup_view = combo.view()
+            if popup_view is not None:
+                popup_view.setFixedWidth(popup_width)
+
+        for model in row_models:
+            severity_combo = model["severity"]
+            type_combo = model["type"]
+            shape_combo = model["shape"]
+            review_combo = model["review"]
+            if isinstance(severity_combo, QComboBox):
+                _fit_combo_popup(severity_combo, min_width=110, max_width=160)
+            if isinstance(type_combo, QComboBox):
+                _fit_combo_popup(type_combo, min_width=125, max_width=180)
+            if isinstance(shape_combo, QComboBox):
+                _fit_combo_popup(shape_combo, min_width=110, max_width=160)
+            if isinstance(review_combo, QComboBox):
+                _fit_combo_popup(review_combo, min_width=120, max_width=175)
+
+        def _jump_to_row(row_index: int, _column: int) -> None:
+            if row_index < 0 or row_index >= table.rowCount():
+                return
+            marker_item = table.item(row_index, 1)
+            if marker_item is None:
+                return
+            marker_ms = int(marker_item.data(Qt.UserRole) or 0)
+            self.seek_playground_preview(marker_ms)
+
+        table.cellDoubleClicked.connect(_jump_to_row)
+        layout.addWidget(table, stretch=1)
+
+        button_box = QDialogButtonBox(dialog)
+        save_btn = button_box.addButton("Save Labels", QDialogButtonBox.AcceptRole)
+        cancel_btn = button_box.addButton(QDialogButtonBox.Cancel)
+        layout.addWidget(button_box)
+
+        def _on_save() -> None:
+            new_user_markers = set(user_markers)
+            new_user_details: dict[int, dict[str, str]] = {}
+            new_detected_reviews: dict[str, dict[int, dict[str, str]]] = {"standard": {}, "fast": {}}
+
+            for row_idx, model in enumerate(row_models):
+                entry = dict(model.get("entry", {}))
+                marker_ms = int(entry.get("marker_ms", 0))
+                source_kind = str(entry.get("source_kind", "user"))
+                mode = str(entry.get("mode", "user"))
+                severity = str(model["severity"].currentText()).strip()
+                glitch_type = str(model["type"].currentText()).strip()
+                shape = str(model["shape"].currentText()).strip()
+                review = str(model["review"].currentText()).strip()
+                notes_item = table.item(row_idx, 6)
+                notes = str(notes_item.text()).strip() if notes_item is not None else ""
+                promote = bool(model["promote"].isChecked())
+
+                if source_kind == "user":
+                    new_user_details[marker_ms] = {
+                        "severity": severity,
+                        "type": glitch_type,
+                        "shape": shape,
+                        "notes": notes,
+                    }
+                    continue
+
+                if mode not in ("standard", "fast"):
+                    continue
+                new_detected_reviews[mode][marker_ms] = {
+                    "review": review,
+                    "severity": severity,
+                    "type": glitch_type,
+                    "shape": shape,
+                    "notes": notes,
+                }
+                if promote:
+                    new_user_markers.add(marker_ms)
+                    new_user_details[marker_ms] = {
+                        "severity": severity,
+                        "type": glitch_type,
+                        "shape": shape,
+                        "notes": notes,
+                    }
+
+            self._set_playground_markers(marker_path, sorted(new_user_markers))
+            self._set_playground_user_marker_details(
+                marker_path,
+                details_by_marker_ms=new_user_details,
+            )
+            self._set_playground_detected_marker_reviews(
+                marker_path,
+                reviews_by_mode=new_detected_reviews,
+            )
+            self._save_playground_markers_for_loaded()
+            self.append_console(
+                f"Marker labels saved for {Path(marker_path).name}: "
+                f"user={len(new_user_markers)}, detected-standard={len(detected_standard)}, "
+                f"detected-fast={len(detected_fast)}"
+            )
+            dialog.accept()
+
+        save_btn.clicked.connect(_on_save)
+        cancel_btn.clicked.connect(lambda: dialog.reject())
+        dialog.exec()
 
     def update_playground_controls(self) -> None:
         file_count = len(self._playground_loaded_files)
@@ -1368,6 +1859,9 @@ class MainWindow(QMainWindow):
         )
         self.playground_clear_markers_button.setEnabled(
             has_file and (not batch_mode) and not controls_locked and len(self._playground_current_markers()) > 0
+        )
+        self.playground_manage_markers_button.setEnabled(
+            has_file and (not batch_mode) and not controls_locked
         )
         if self._playground_is_playing:
             self.playground_preview_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPause))
@@ -1465,6 +1959,15 @@ class MainWindow(QMainWindow):
         minutes = (total_seconds % 3600) // 60
         seconds = total_seconds % 60
         return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    def _format_playground_time_hms_ms(self, position_ms: int) -> str:
+        total_ms = max(0, int(position_ms))
+        total_seconds = total_ms // 1000
+        millis = total_ms % 1000
+        hours = total_seconds // 3600
+        minutes = (total_seconds % 3600) // 60
+        seconds = total_seconds % 60
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
 
     def _set_playground_seek_time_display(self, position_ms: int) -> None:
         if not hasattr(self, "playground_seek_time"):
@@ -2353,11 +2856,19 @@ class MainWindow(QMainWindow):
                 else list(self._playground_markers_by_path.get(result.file.path, []))
             )
             warning_payload = self._playground_warning_markers_by_path.get(result.file.path, {})
+            user_details = self._playground_user_marker_details_by_path.get(result.file.path, {})
+            detected_reviews = self._playground_detected_marker_reviews_by_path.get(
+                result.file.path, {"standard": {}, "fast": {}}
+            )
             save_marker_sidecar_payload(
                 result.file,
                 markers_ms=manual_markers,
                 detected_standard_ms=list(warning_payload.get("standard", [])),
                 detected_fast_ms=list(warning_payload.get("fast", [])),
+                user_marker_details=dict(user_details if isinstance(user_details, dict) else {}),
+                detected_marker_reviews=dict(
+                    detected_reviews if isinstance(detected_reviews, dict) else {"standard": {}, "fast": {}}
+                ),
             )
         if update_ui:
             self.playground_table.setRowCount(len(rows))

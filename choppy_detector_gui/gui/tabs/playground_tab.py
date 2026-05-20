@@ -229,6 +229,14 @@ def build_playground_tab(window) -> None:
     window.playground_clear_markers_button.setMaximumWidth(90)
     marker_row.addWidget(window.playground_clear_markers_button)
 
+    window.playground_manage_markers_button = QPushButton("Manage Markers...")
+    window.playground_manage_markers_button.clicked.connect(window.open_playground_marker_manager)
+    window.playground_manage_markers_button.setToolTip(
+        "Open marker manager to review user/detected markers, add labels, and mark false positives."
+    )
+    window.playground_manage_markers_button.setMaximumWidth(140)
+    marker_row.addWidget(window.playground_manage_markers_button)
+
     marker_row.addWidget(QLabel("Latency"))
     window.playground_marker_latency_ms_spin = QSpinBox()
     window.playground_marker_latency_ms_spin.setRange(0, 1000)

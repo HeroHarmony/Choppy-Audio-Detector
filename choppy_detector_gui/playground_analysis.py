@@ -1985,7 +1985,102 @@ def _normalize_marker_points(values: object) -> list[int]:
     return sorted(set(normalized))
 
 
-def load_marker_sidecar_payload(wav_path: str | Path) -> dict[str, list[int]]:
+def _normalize_marker_detail_payload(values: object) -> dict[int, dict[str, str]]:
+    if not isinstance(values, dict):
+        return {}
+    normalized: dict[int, dict[str, str]] = {}
+    for raw_key, raw_value in values.items():
+        try:
+            marker_ms = int(round(float(raw_key)))
+        except Exception:
+            continue
+        if marker_ms < 0 or not isinstance(raw_value, dict):
+            continue
+        severity = str(raw_value.get("severity", "")).strip()
+        glitch_type = str(raw_value.get("type", "")).strip()
+        shape = str(raw_value.get("shape", "")).strip()
+        notes = str(raw_value.get("notes", "")).strip()
+        normalized[marker_ms] = {
+            "severity": severity,
+            "type": glitch_type,
+            "shape": shape,
+            "notes": notes,
+        }
+    return normalized
+
+
+def _normalize_detected_review_payload(values: object) -> dict[str, dict[int, dict[str, str]]]:
+    if not isinstance(values, dict):
+        return {"standard": {}, "fast": {}}
+
+    def _normalize_mode(mode_key: str) -> dict[int, dict[str, str]]:
+        mode_payload = values.get(mode_key)
+        if not isinstance(mode_payload, dict):
+            return {}
+        normalized: dict[int, dict[str, str]] = {}
+        for raw_key, raw_value in mode_payload.items():
+            try:
+                marker_ms = int(round(float(raw_key)))
+            except Exception:
+                continue
+            if marker_ms < 0 or not isinstance(raw_value, dict):
+                continue
+            review = str(raw_value.get("review", "")).strip()
+            severity = str(raw_value.get("severity", "")).strip()
+            glitch_type = str(raw_value.get("type", "")).strip()
+            shape = str(raw_value.get("shape", "")).strip()
+            notes = str(raw_value.get("notes", "")).strip()
+            normalized[marker_ms] = {
+                "review": review,
+                "severity": severity,
+                "type": glitch_type,
+                "shape": shape,
+                "notes": notes,
+            }
+        return normalized
+
+    return {
+        "standard": _normalize_mode("standard"),
+        "fast": _normalize_mode("fast"),
+    }
+
+
+def _stringify_marker_map(values: dict[int, dict[str, str]]) -> dict[str, dict[str, str]]:
+    output: dict[str, dict[str, str]] = {}
+    for marker_ms in sorted(values):
+        payload = values.get(marker_ms, {})
+        if not isinstance(payload, dict):
+            continue
+        output[str(int(marker_ms))] = {
+            "severity": str(payload.get("severity", "")).strip(),
+            "type": str(payload.get("type", "")).strip(),
+            "shape": str(payload.get("shape", "")).strip(),
+            "notes": str(payload.get("notes", "")).strip(),
+        }
+    return output
+
+
+def _stringify_detected_review_map(values: dict[str, dict[int, dict[str, str]]]) -> dict[str, dict[str, dict[str, str]]]:
+    output: dict[str, dict[str, dict[str, str]]] = {"standard": {}, "fast": {}}
+    for mode_key in ("standard", "fast"):
+        mode_values = values.get(mode_key, {})
+        if not isinstance(mode_values, dict):
+            continue
+        for marker_ms in sorted(mode_values):
+            payload = mode_values.get(marker_ms, {})
+            if not isinstance(payload, dict):
+                continue
+            output[mode_key][str(int(marker_ms))] = {
+                "review": str(payload.get("review", "")).strip(),
+                "severity": str(payload.get("severity", "")).strip(),
+                "type": str(payload.get("type", "")).strip(),
+                "shape": str(payload.get("shape", "")).strip(),
+                "notes": str(payload.get("notes", "")).strip(),
+            }
+    return output
+
+
+def load_marker_sidecar_payload(wav_path: str | Path) -> dict[str, object]:
     sidecar = marker_sidecar_path(wav_path)
     try:
         payload = json.loads(sidecar.read_text(encoding="utf-8"))
@@ -1994,18 +2089,24 @@ def load_marker_sidecar_payload(wav_path: str | Path) -> dict[str, list[int]]:
             "markers_ms": [],
             "detected_standard_ms": [],
             "detected_fast_ms": [],
+            "user_marker_details": {},
+            "detected_marker_reviews": {"standard": {}, "fast": {}},
         }
     except Exception:
         return {
             "markers_ms": [],
             "detected_standard_ms": [],
             "detected_fast_ms": [],
+            "user_marker_details": {},
+            "detected_marker_reviews": {"standard": {}, "fast": {}},
         }
     if not isinstance(payload, dict):
         return {
             "markers_ms": [],
             "detected_standard_ms": [],
             "detected_fast_ms": [],
+            "user_marker_details": {},
+            "detected_marker_reviews": {"standard": {}, "fast": {}},
         }
 
     manual_markers = _normalize_marker_points(payload.get("markers_ms"))
@@ -2017,10 +2118,15 @@ def load_marker_sidecar_payload(wav_path: str | Path) -> dict[str, list[int]]:
         detected_standard = []
         detected_fast = []
 
+    user_marker_details = _normalize_marker_detail_payload(payload.get("user_marker_details"))
+    detected_marker_reviews = _normalize_detected_review_payload(payload.get("detected_marker_reviews"))
+
     return {
         "markers_ms": manual_markers,
         "detected_standard_ms": detected_standard,
         "detected_fast_ms": detected_fast,
+        "user_marker_details": user_marker_details,
+        "detected_marker_reviews": detected_marker_reviews,
     }
 
 
@@ -2038,6 +2144,8 @@ def save_marker_sidecar(
         markers_ms=markers_ms,
         detected_standard_ms=list(existing.get("detected_standard_ms", [])),
         detected_fast_ms=list(existing.get("detected_fast_ms", [])),
+        user_marker_details=dict(existing.get("user_marker_details", {})),
+        detected_marker_reviews=dict(existing.get("detected_marker_reviews", {"standard": {}, "fast": {}})),
     )
 
 
@@ -2047,13 +2155,36 @@ def save_marker_sidecar_payload(
     markers_ms: list[int],
     detected_standard_ms: list[int],
     detected_fast_ms: list[int],
+    user_marker_details: dict[int, dict[str, str]] | None = None,
+    detected_marker_reviews: dict[str, dict[int, dict[str, str]]] | None = None,
 ) -> Path:
     sidecar = marker_sidecar_path(loaded.path)
     cleaned = _normalize_marker_points(markers_ms)
     detected_standard = _normalize_marker_points(detected_standard_ms)
     detected_fast = _normalize_marker_points(detected_fast_ms)
+    normalized_user_details = _normalize_marker_detail_payload(user_marker_details or {})
+    normalized_detected_reviews = _normalize_detected_review_payload(detected_marker_reviews or {})
+
+    # Keep only detail/review entries that still exist in current marker lanes.
+    normalized_user_details = {
+        marker_ms: payload
+        for marker_ms, payload in normalized_user_details.items()
+        if marker_ms in cleaned
+    }
+    detected_standard_set = set(detected_standard)
+    detected_fast_set = set(detected_fast)
+    normalized_detected_reviews["standard"] = {
+        marker_ms: payload
+        for marker_ms, payload in normalized_detected_reviews.get("standard", {}).items()
+        if marker_ms in detected_standard_set
+    }
+    normalized_detected_reviews["fast"] = {
+        marker_ms: payload
+        for marker_ms, payload in normalized_detected_reviews.get("fast", {}).items()
+        if marker_ms in detected_fast_set
+    }
     payload = {
-        "version": 2,
+        "version": 3,
         "wav_file": Path(loaded.path).name,
         "duration_ms": int(loaded.duration_ms),
         "sample_rate": int(loaded.sample_rate),
@@ -2063,6 +2194,8 @@ def save_marker_sidecar_payload(
             "standard_ms": detected_standard,
             "fast_ms": detected_fast,
         },
+        "user_marker_details": _stringify_marker_map(normalized_user_details),
+        "detected_marker_reviews": _stringify_detected_review_map(normalized_detected_reviews),
     }
     sidecar.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return sidecar

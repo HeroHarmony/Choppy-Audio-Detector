@@ -856,26 +856,59 @@ class MainWindow(QMainWindow):
         self.update_command_service()
         self.update_twitch_status_from_settings()
 
+    def _playground_dialog_start_dir(self) -> str:
+        configured = str(self.settings.playground_last_dir or "").strip()
+        if configured:
+            configured_path = Path(configured).expanduser()
+            if configured_path.is_dir():
+                return str(configured_path)
+        tool_dir = Path(__file__).resolve().parent
+        if tool_dir.is_dir():
+            return str(tool_dir)
+        active = self._playground_audio_file
+        if active is not None:
+            parent = Path(active.path).expanduser().parent
+            if parent.is_dir():
+                return str(parent)
+        return str(Path.home())
+
+    def _remember_playground_last_dir(self, paths: list[str]) -> None:
+        for raw in paths:
+            candidate = str(raw or "").strip()
+            if not candidate:
+                continue
+            parent = Path(candidate).expanduser().parent
+            if not parent.is_dir():
+                continue
+            normalized = str(parent)
+            if normalized == str(self.settings.playground_last_dir or "").strip():
+                return
+            self.settings.playground_last_dir = normalized
+            save_settings(self.settings)
+            return
+
     def browse_playground_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select WAV file",
-            "",
+            self._playground_dialog_start_dir(),
             "WAV files (*.wav);;All files (*)",
         )
         if not path:
             return
+        self._remember_playground_last_dir([path])
         self.load_playground_files([path])
 
     def browse_playground_files_batch(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Select WAV files",
-            "",
+            self._playground_dialog_start_dir(),
             "WAV files (*.wav);;All files (*)",
         )
         if not paths:
             return
+        self._remember_playground_last_dir(list(paths))
         self.load_playground_files(paths)
 
     def load_playground_file_clicked(self) -> None:
@@ -929,6 +962,7 @@ class MainWindow(QMainWindow):
 
         self._playground_loaded_files = loaded_files
         self._playground_audio_file = loaded_files[0]
+        self._remember_playground_last_dir([loaded_files[0].path])
         self._playground_markers_by_path = {}
         self._playground_warning_markers_by_path = {}
         self._playground_user_marker_details_by_path = {}

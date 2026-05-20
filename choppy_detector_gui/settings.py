@@ -286,6 +286,7 @@ class AppSettings:
     preview_meter_fps: int = 20
     dark_mode_enabled: bool = True
     enable_clip_capture_buffer: bool = False
+    playground_last_dir: str = ""
     advanced_alert_config: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_ALERT_CONFIG))
     advanced_thresholds: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_THRESHOLDS))
     detection_methods: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_APPROACHES))
@@ -311,6 +312,7 @@ class AppSettings:
         self.preview_meter_fps = min(60, max(5, int(self.preview_meter_fps or 20)))
         self.dark_mode_enabled = bool(self.dark_mode_enabled)
         self.enable_clip_capture_buffer = bool(self.enable_clip_capture_buffer)
+        self.playground_last_dir = str(self.playground_last_dir or "").strip()
         self.advanced_alert_config = _merge_numeric_dict(DEFAULT_ALERT_CONFIG, self.advanced_alert_config)
         self.advanced_thresholds = _merge_numeric_dict(DEFAULT_THRESHOLDS, self.advanced_thresholds)
         self.detection_methods = _merge_bool_dict(DEFAULT_APPROACHES, self.detection_methods)
@@ -406,6 +408,7 @@ class AppSettings:
             preview_meter_fps=int(data.get("preview_meter_fps") or 20),
             dark_mode_enabled=bool(data.get("dark_mode_enabled", True)),
             enable_clip_capture_buffer=bool(data.get("enable_clip_capture_buffer", False)),
+            playground_last_dir=str(data.get("playground_last_dir") or "").strip(),
             advanced_alert_config=dict(data.get("advanced_alert_config") or DEFAULT_ALERT_CONFIG),
             advanced_thresholds=dict(data.get("advanced_thresholds") or DEFAULT_THRESHOLDS),
             detection_methods=dict(data.get("detection_methods") or DEFAULT_APPROACHES),

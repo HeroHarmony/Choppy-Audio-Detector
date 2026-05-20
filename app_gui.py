@@ -96,10 +96,10 @@ from choppy_detector_gui.playground_analysis import (
     LoadedWavFile,
     analyze_wav_file,
     load_baseline_sidecar,
-    load_marker_sidecar,
+    load_marker_sidecar_payload,
     load_wav_file,
     save_baseline_sidecar,
-    save_marker_sidecar,
+    save_marker_sidecar_payload,
     write_mono_wav_file,
     write_compact_report,
 )
@@ -923,7 +923,13 @@ class MainWindow(QMainWindow):
         self._playground_warning_markers_by_path = {}
         self._playground_baseline_profiles_by_path = {}
         for loaded in loaded_files:
-            self._set_playground_markers(loaded.path, load_marker_sidecar(loaded.path))
+            marker_payload = load_marker_sidecar_payload(loaded.path)
+            self._set_playground_markers(loaded.path, list(marker_payload.get("markers_ms", [])))
+            self._set_playground_warning_markers(
+                loaded.path,
+                standard_markers_ms=list(marker_payload.get("detected_standard_ms", [])),
+                fast_markers_ms=list(marker_payload.get("detected_fast_ms", [])),
+            )
             baseline_payload = load_baseline_sidecar(loaded.path)
             if baseline_payload is not None:
                 self._playground_baseline_profiles_by_path[loaded.path] = baseline_payload
@@ -1254,7 +1260,13 @@ class MainWindow(QMainWindow):
         if loaded is None:
             return
         markers = list(self._playground_markers_by_path.get(marker_path, []))
-        save_marker_sidecar(loaded, markers)
+        warning_payload = self._playground_warning_markers_by_path.get(marker_path, {})
+        save_marker_sidecar_payload(
+            loaded,
+            markers_ms=markers,
+            detected_standard_ms=list(warning_payload.get("standard", [])),
+            detected_fast_ms=list(warning_payload.get("fast", [])),
+        )
 
     def add_playground_marker(self) -> None:
         if self._playground_batch_mode():
@@ -2334,6 +2346,18 @@ class MainWindow(QMainWindow):
                 result.file.path,
                 standard_markers_ms=standard_warning_markers,
                 fast_markers_ms=fast_warning_markers,
+            )
+            manual_markers = (
+                list(markers_ms)
+                if markers_ms is not None
+                else list(self._playground_markers_by_path.get(result.file.path, []))
+            )
+            warning_payload = self._playground_warning_markers_by_path.get(result.file.path, {})
+            save_marker_sidecar_payload(
+                result.file,
+                markers_ms=manual_markers,
+                detected_standard_ms=list(warning_payload.get("standard", [])),
+                detected_fast_ms=list(warning_payload.get("fast", [])),
             )
         if update_ui:
             self.playground_table.setRowCount(len(rows))

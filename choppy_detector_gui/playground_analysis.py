@@ -1971,21 +1971,11 @@ def baseline_sidecar_path(wav_path: str | Path) -> Path:
     return path.with_suffix(path.suffix + ".baseline.json")
 
 
-def load_marker_sidecar(wav_path: str | Path) -> list[int]:
-    sidecar = marker_sidecar_path(wav_path)
-    try:
-        payload = json.loads(sidecar.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
-    except Exception:
-        return []
-    if not isinstance(payload, dict):
-        return []
-    markers = payload.get("markers_ms")
-    if not isinstance(markers, list):
+def _normalize_marker_points(values: object) -> list[int]:
+    if not isinstance(values, list):
         return []
     normalized: list[int] = []
-    for item in markers:
+    for item in values:
         try:
             value = int(round(float(item)))
         except Exception:
@@ -1995,19 +1985,84 @@ def load_marker_sidecar(wav_path: str | Path) -> list[int]:
     return sorted(set(normalized))
 
 
+def load_marker_sidecar_payload(wav_path: str | Path) -> dict[str, list[int]]:
+    sidecar = marker_sidecar_path(wav_path)
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {
+            "markers_ms": [],
+            "detected_standard_ms": [],
+            "detected_fast_ms": [],
+        }
+    except Exception:
+        return {
+            "markers_ms": [],
+            "detected_standard_ms": [],
+            "detected_fast_ms": [],
+        }
+    if not isinstance(payload, dict):
+        return {
+            "markers_ms": [],
+            "detected_standard_ms": [],
+            "detected_fast_ms": [],
+        }
+
+    manual_markers = _normalize_marker_points(payload.get("markers_ms"))
+    detected_payload = payload.get("detected_markers")
+    if isinstance(detected_payload, dict):
+        detected_standard = _normalize_marker_points(detected_payload.get("standard_ms"))
+        detected_fast = _normalize_marker_points(detected_payload.get("fast_ms"))
+    else:
+        detected_standard = []
+        detected_fast = []
+
+    return {
+        "markers_ms": manual_markers,
+        "detected_standard_ms": detected_standard,
+        "detected_fast_ms": detected_fast,
+    }
+
+
+def load_marker_sidecar(wav_path: str | Path) -> list[int]:
+    return list(load_marker_sidecar_payload(wav_path).get("markers_ms", []))
+
+
 def save_marker_sidecar(
     loaded: LoadedWavFile,
     markers_ms: list[int],
 ) -> Path:
+    existing = load_marker_sidecar_payload(loaded.path)
+    return save_marker_sidecar_payload(
+        loaded,
+        markers_ms=markers_ms,
+        detected_standard_ms=list(existing.get("detected_standard_ms", [])),
+        detected_fast_ms=list(existing.get("detected_fast_ms", [])),
+    )
+
+
+def save_marker_sidecar_payload(
+    loaded: LoadedWavFile,
+    *,
+    markers_ms: list[int],
+    detected_standard_ms: list[int],
+    detected_fast_ms: list[int],
+) -> Path:
     sidecar = marker_sidecar_path(loaded.path)
-    cleaned = sorted(set(max(0, int(round(v))) for v in markers_ms))
+    cleaned = _normalize_marker_points(markers_ms)
+    detected_standard = _normalize_marker_points(detected_standard_ms)
+    detected_fast = _normalize_marker_points(detected_fast_ms)
     payload = {
-        "version": 1,
+        "version": 2,
         "wav_file": Path(loaded.path).name,
         "duration_ms": int(loaded.duration_ms),
         "sample_rate": int(loaded.sample_rate),
         "channel_count": int(loaded.channel_count),
         "markers_ms": cleaned,
+        "detected_markers": {
+            "standard_ms": detected_standard,
+            "fast_ms": detected_fast,
+        },
     }
     sidecar.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return sidecar

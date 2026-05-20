@@ -1602,6 +1602,55 @@ class MainWindow(QMainWindow):
                 text_height = option.fontMetrics.height() + 4
                 return QSize(hinted.width(), max(18, min(22, text_height)))
 
+        def _type_tooltip(selected_type: str) -> str:
+            selected = str(selected_type or "").strip()
+            selected_line = f"Selected: {selected or '(none)'}"
+            return (
+                f"{selected_line}\n\n"
+                "Type guide (choose closest match):\n"
+                "• cut/drop: abrupt cutout, jump, or hard discontinuity in audio.\n"
+                "• texture/flutter: robotic, buzzy, warbly, helicopter-like texture.\n"
+                "• quiet/muffled: sudden dullness, reduced presence, or low-volume veil.\n"
+                "• unsure: glitch is heard, but type is unclear.\n\n"
+                "Tip: Use Notes for extra detail (for example 'only on sibilants' or 'during music peaks')."
+            )
+
+        def _severity_tooltip(selected_severity: str) -> str:
+            selected = str(selected_severity or "").strip()
+            selected_line = f"Selected: {selected or '(none)'}"
+            return (
+                f"{selected_line}\n\n"
+                "Severity guide:\n"
+                "• low: brief/minor artifact; easy to miss, low impact.\n"
+                "• medium: clearly audible glitch; noticeable quality drop.\n"
+                "• high: severe or disruptive glitch; major listening impact.\n\n"
+                "Tip: Judge impact on listener experience, not only raw loudness."
+            )
+
+        def _shape_tooltip(selected_shape: str) -> str:
+            selected = str(selected_shape or "").strip()
+            selected_line = f"Selected: {selected or '(none)'}"
+            return (
+                f"{selected_line}\n\n"
+                "Shape guide:\n"
+                "• single: one isolated hit/click/drop moment.\n"
+                "• burst: several quick hits clustered together.\n"
+                "• sustained: continuous or lingering degradation.\n\n"
+                "Tip: Pick the closest temporal pattern even if boundaries are fuzzy."
+            )
+
+        def _review_tooltip(selected_review: str) -> str:
+            selected = str(selected_review or "").strip()
+            selected_line = f"Selected: {selected or '(none)'}"
+            return (
+                f"{selected_line}\n\n"
+                "Review guide:\n"
+                "• confirmed: valid glitch detection.\n"
+                "• false_positive: detector flagged it, but not a true glitch.\n"
+                "• unsure: needs more listening/context before deciding.\n\n"
+                "Tip: Use false_positive to improve future detector tuning."
+            )
+
         def _build_combo(options: list[str], value: str) -> QComboBox:
             combo = QComboBox()
             combo.setStyleSheet("QComboBox { combobox-popup: 0; }")
@@ -1646,6 +1695,22 @@ class MainWindow(QMainWindow):
             notes_item = QTableWidgetItem(str(detail.get("notes", "")))
             promote_check = QCheckBox()
             promote_check.setChecked(False)
+            severity_combo.setToolTip(_severity_tooltip(severity_combo.currentText()))
+            severity_combo.currentTextChanged.connect(
+                lambda text, combo=severity_combo: combo.setToolTip(_severity_tooltip(text))
+            )
+            type_combo.setToolTip(_type_tooltip(type_combo.currentText()))
+            type_combo.currentTextChanged.connect(
+                lambda text, combo=type_combo: combo.setToolTip(_type_tooltip(text))
+            )
+            shape_combo.setToolTip(_shape_tooltip(shape_combo.currentText()))
+            shape_combo.currentTextChanged.connect(
+                lambda text, combo=shape_combo: combo.setToolTip(_shape_tooltip(text))
+            )
+            review_combo.setToolTip(_review_tooltip(review_combo.currentText()))
+            review_combo.currentTextChanged.connect(
+                lambda text, combo=review_combo: combo.setToolTip(_review_tooltip(text))
+            )
 
             if source_kind == "user":
                 promote_check.setEnabled(False)

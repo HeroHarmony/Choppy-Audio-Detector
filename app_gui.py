@@ -1635,6 +1635,8 @@ class MainWindow(QMainWindow):
             time_item = QTableWidgetItem(self._format_playground_time_hms_ms(marker_ms))
             time_item.setFlags(time_item.flags() & ~Qt.ItemIsEditable)
             time_item.setData(Qt.UserRole, marker_ms)
+            time_item.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+            time_item.setToolTip("Click to play marker preview (2s).")
             table.setItem(row_idx, 1, time_item)
 
             severity_combo = _build_combo(severity_options, str(detail.get("severity", "")))
@@ -1722,6 +1724,36 @@ class MainWindow(QMainWindow):
             if isinstance(review_combo, QComboBox):
                 _fit_combo_popup(review_combo, min_width=120, max_width=175)
 
+        active_preview_row: int | None = None
+        preview_reset_timer = QTimer(dialog)
+        preview_reset_timer.setSingleShot(True)
+
+        def _set_time_cell_preview_state(row_index: int, *, playing: bool) -> None:
+            time_item = table.item(row_index, 1)
+            if time_item is None:
+                return
+            if playing:
+                time_item.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
+                time_item.setToolTip("Click to stop marker preview.")
+            else:
+                time_item.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+                time_item.setToolTip("Click to play marker preview (2s).")
+
+        def _clear_active_preview_state() -> None:
+            nonlocal active_preview_row
+            if active_preview_row is not None:
+                _set_time_cell_preview_state(active_preview_row, playing=False)
+            active_preview_row = None
+            preview_reset_timer.stop()
+
+        def _stop_marker_preview() -> None:
+            if SOUNDDEVICE_AVAILABLE:
+                try:
+                    sd.stop()
+                except Exception:
+                    pass
+            _clear_active_preview_state()
+
         def _jump_to_row(row_index: int, _column: int) -> None:
             if row_index < 0 or row_index >= table.rowCount():
                 return
@@ -1731,7 +1763,61 @@ class MainWindow(QMainWindow):
             marker_ms = int(marker_item.data(Qt.UserRole) or 0)
             self.seek_playground_preview(marker_ms)
 
+        def _play_marker_preview(row_index: int, column_index: int) -> None:
+            nonlocal active_preview_row
+            if column_index != 1:
+                return
+            if row_index < 0 or row_index >= table.rowCount():
+                return
+            if active_preview_row is not None and active_preview_row == row_index:
+                _stop_marker_preview()
+                return
+            marker_item = table.item(row_index, 1)
+            if marker_item is None:
+                return
+            marker_ms = int(marker_item.data(Qt.UserRole) or 0)
+            _stop_marker_preview()
+            self.seek_playground_preview(marker_ms)
+            if not SOUNDDEVICE_AVAILABLE:
+                return
+
+            channel_idx = max(0, min(self.playground_channel_spin.value() - 1, loaded.channel_count - 1))
+            audio = loaded.samples[:, channel_idx]
+            if int(audio.size) <= 0:
+                return
+
+            preview_preroll_ms = 300
+            preview_postroll_ms = 1700
+            snippet_start_ms = max(0, marker_ms - preview_preroll_ms)
+            snippet_end_ms = min(int(loaded.duration_ms), marker_ms + preview_postroll_ms)
+            if snippet_end_ms <= snippet_start_ms:
+                return
+
+            start_sample = int(round((snippet_start_ms / 1000.0) * float(loaded.sample_rate)))
+            end_sample = int(round((snippet_end_ms / 1000.0) * float(loaded.sample_rate)))
+            start_sample = max(0, min(start_sample, int(audio.shape[0])))
+            end_sample = max(start_sample + 1, min(end_sample, int(audio.shape[0])))
+            snippet = audio[start_sample:end_sample]
+            if int(snippet.size) <= 0:
+                return
+
+            try:
+                sd.stop()
+            except Exception:
+                pass
+            try:
+                sd.play(snippet, samplerate=loaded.sample_rate, blocking=False)
+            except Exception:
+                return
+            active_preview_row = row_index
+            _set_time_cell_preview_state(row_index, playing=True)
+            snippet_duration_ms = int(round((int(snippet.size) / float(loaded.sample_rate)) * 1000.0))
+            preview_reset_timer.start(max(120, snippet_duration_ms + 80))
+
         table.cellDoubleClicked.connect(_jump_to_row)
+        table.cellClicked.connect(_play_marker_preview)
+        preview_reset_timer.timeout.connect(_clear_active_preview_state)
+        dialog.finished.connect(lambda _code: _stop_marker_preview())
         layout.addWidget(table, stretch=1)
 
         button_box = QDialogButtonBox(dialog)

@@ -338,6 +338,7 @@ class MainWindow(QMainWindow):
         self._playground_preview_active_path: str | None = None
         self._playground_preview_active_channel_index: int = 0
         self._playground_markers_by_path: dict[str, list[int]] = {}
+        self._playground_warning_markers_by_path: dict[str, dict[str, list[int]]] = {}
         self._playground_baseline_profiles_by_path: dict[str, dict] = {}
         self._playground_marker_flash_phase = False
         self._playground_display_peak_dbfs = -120.0
@@ -908,6 +909,7 @@ class MainWindow(QMainWindow):
             self._playground_audio_file = None
             self._playground_loaded_files = []
             self._playground_markers_by_path = {}
+            self._playground_warning_markers_by_path = {}
             self._playground_baseline_profiles_by_path = {}
             self._sync_playground_progress_for_loaded(None)
             self.update_playground_controls()
@@ -918,6 +920,7 @@ class MainWindow(QMainWindow):
         self._playground_loaded_files = loaded_files
         self._playground_audio_file = loaded_files[0]
         self._playground_markers_by_path = {}
+        self._playground_warning_markers_by_path = {}
         self._playground_baseline_profiles_by_path = {}
         for loaded in loaded_files:
             self._set_playground_markers(loaded.path, load_marker_sidecar(loaded.path))
@@ -1059,6 +1062,15 @@ class MainWindow(QMainWindow):
             return []
         return list(self._playground_markers_by_path.get(marker_path, []))
 
+    def _playground_current_warning_markers(self) -> tuple[list[int], list[int]]:
+        marker_path = self._playground_marker_context_path()
+        if marker_path is None:
+            return [], []
+        payload = self._playground_warning_markers_by_path.get(marker_path, {})
+        if not isinstance(payload, dict):
+            return [], []
+        return list(payload.get("standard", [])), list(payload.get("fast", []))
+
     def _playground_batch_mode(self) -> bool:
         return len(self._playground_loaded_files) > 1
 
@@ -1084,11 +1096,84 @@ class MainWindow(QMainWindow):
             self.playground_progress.set_markers_ms(cleaned)
         self.update_playground_marker_status()
 
+    def _set_playground_warning_markers(
+        self,
+        path: str,
+        *,
+        standard_markers_ms: list[int],
+        fast_markers_ms: list[int],
+    ) -> None:
+        standard_cleaned = sorted({max(0, int(round(v))) for v in standard_markers_ms})
+        fast_cleaned = sorted({max(0, int(round(v))) for v in fast_markers_ms})
+        self._playground_warning_markers_by_path[path] = {
+            "standard": standard_cleaned,
+            "fast": fast_cleaned,
+        }
+        marker_path = self._playground_marker_context_path()
+        if marker_path is not None and marker_path == path and not self._playground_batch_mode():
+            self.playground_progress.set_detection_markers_ms(
+                standard_markers_ms=standard_cleaned,
+                fast_markers_ms=fast_cleaned,
+            )
+
+    def _derive_playground_warning_markers(self, result) -> tuple[list[int], list[int]]:
+        alert = self.settings.advanced_alert_config if isinstance(self.settings.advanced_alert_config, dict) else {}
+        confidence_threshold = float(alert.get("confidence_threshold", 70.0))
+        detection_window_ms = int(round(float(alert.get("detection_window_seconds", 120.0)) * 1000.0))
+        detections_for_alert = max(1, int(alert.get("detections_for_alert", 6)))
+        fast_min_conf = float(alert.get("fast_alert_min_confidence", 75.0))
+        fast_window_ms = int(round(float(alert.get("fast_alert_window_seconds", 15.0)) * 1000.0))
+        fast_burst_required = max(1, int(alert.get("fast_alert_burst_detections", 4)))
+        alert_cooldown_ms = max(1, int(alert.get("alert_cooldown_ms", 60_000)))
+
+        counted_rows = [
+            row
+            for row in result.rows
+            if row.deduped_detection and row.high_confidence and not row.suppressed_by_warmup
+        ]
+        standard_hits: deque[int] = deque()
+        fast_hits: deque[int] = deque()
+        standard_warning_markers: list[int] = []
+        fast_warning_markers: list[int] = []
+        last_alert_ms = -10_000_000
+
+        for row in counted_rows:
+            event_time_ms = int(row.start_ms)
+            conf_pct = float(row.confidence_pct)
+
+            if conf_pct >= confidence_threshold:
+                standard_hits.append(event_time_ms)
+                while standard_hits and (event_time_ms - standard_hits[0]) > detection_window_ms:
+                    standard_hits.popleft()
+
+            if conf_pct >= fast_min_conf and bool(row.primary_hit):
+                fast_hits.append(event_time_ms)
+                while fast_hits and (event_time_ms - fast_hits[0]) > fast_window_ms:
+                    fast_hits.popleft()
+
+            if (event_time_ms - last_alert_ms) < alert_cooldown_ms:
+                continue
+
+            if len(standard_hits) >= detections_for_alert:
+                standard_warning_markers.append(event_time_ms)
+                last_alert_ms = event_time_ms
+                continue
+
+            if len(fast_hits) >= fast_burst_required:
+                fast_warning_markers.append(event_time_ms)
+                last_alert_ms = event_time_ms
+
+        return sorted(set(standard_warning_markers)), sorted(set(fast_warning_markers))
+
     def _sync_playground_progress_for_loaded(self, loaded: LoadedWavFile | None) -> None:
         if loaded is None:
             self.playground_progress.set_duration_ms(1)
             self.playground_progress.set_position_ms(0)
             self.playground_progress.set_markers_ms([])
+            self.playground_progress.set_detection_markers_ms(
+                standard_markers_ms=[],
+                fast_markers_ms=[],
+            )
             self.playground_progress.set_marker_alert(active_marker_ms=None, flash_on=False)
             self._set_playground_seek_time_display(0)
             self._reset_playground_preview_meters()
@@ -1096,8 +1181,17 @@ class MainWindow(QMainWindow):
         self.playground_progress.set_duration_ms(int(max(1, loaded.duration_ms)))
         if self._playground_batch_mode():
             self.playground_progress.set_markers_ms([])
+            self.playground_progress.set_detection_markers_ms(
+                standard_markers_ms=[],
+                fast_markers_ms=[],
+            )
         else:
             self.playground_progress.set_markers_ms(list(self._playground_markers_by_path.get(loaded.path, [])))
+            warning_standard, warning_fast = self._playground_current_warning_markers()
+            self.playground_progress.set_detection_markers_ms(
+                standard_markers_ms=warning_standard,
+                fast_markers_ms=warning_fast,
+            )
         self._set_playground_seek_time_display(int(self._playground_preview_start_offset_ms))
         if not self._playground_is_playing:
             self._reset_playground_preview_meters()
@@ -1254,7 +1348,8 @@ class MainWindow(QMainWindow):
             self.playground_progress.setToolTip(
                 "Playback progress for WAV mode.\n"
                 "Click the bar to seek preview.\n"
-                "Click a marker to remove it."
+                "Top markers: auto warnings (red=standard path, amber=fast-burst path).\n"
+                "Bottom markers: your manual markers (click to remove)."
             )
         self.playground_add_marker_button.setEnabled(
             has_file and (not batch_mode) and not controls_locked and self._playground_is_playing
@@ -1688,6 +1783,7 @@ class MainWindow(QMainWindow):
                 report_stem=report_stem,
                 source_label="file-legacy",
                 markers_ms=list(row.get("markers_ms", [])),
+                record_warning_markers=False,
                 update_ui=False,
             )
             self.playground_analysis_summary.setPlainText(
@@ -1963,6 +2059,7 @@ class MainWindow(QMainWindow):
                     report_stem=report_stem,
                     source_label="batch-file-legacy",
                     markers_ms=list(row.get("markers_ms", [])),
+                    record_warning_markers=False,
                     update_ui=False,
                 )
                 prod_report_paths.append(str(prod_report_path))
@@ -2227,9 +2324,17 @@ class MainWindow(QMainWindow):
         report_stem: str,
         source_label: str,
         markers_ms: list[int] | None = None,
+        record_warning_markers: bool = True,
         update_ui: bool = True,
     ) -> tuple[Path, str, bool]:
         rows = result.rows
+        if record_warning_markers:
+            standard_warning_markers, fast_warning_markers = self._derive_playground_warning_markers(result)
+            self._set_playground_warning_markers(
+                result.file.path,
+                standard_markers_ms=standard_warning_markers,
+                fast_markers_ms=fast_warning_markers,
+            )
         if update_ui:
             self.playground_table.setRowCount(len(rows))
             for row_index, row in enumerate(rows):

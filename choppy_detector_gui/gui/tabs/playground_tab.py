@@ -180,7 +180,8 @@ def build_playground_tab(window) -> None:
     window.playground_progress.setToolTip(
         "Playback progress for WAV mode.\n"
         "Click the bar to seek preview.\n"
-        "Click a marker to remove it."
+        "Top markers: auto warnings (red=standard path, amber=fast-burst path).\n"
+        "Bottom markers: your manual markers (click to remove)."
     )
     layout.addWidget(window.playground_progress)
 

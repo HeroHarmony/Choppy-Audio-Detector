@@ -16,11 +16,13 @@ class MarkerProgressBar(QWidget):
         self._duration_ms = 1
         self._position_ms = 0
         self._markers_ms: list[int] = []
+        self._warning_standard_markers_ms: list[int] = []
+        self._warning_fast_markers_ms: list[int] = []
         self._active_marker_ms: int | None = None
         self._flash_on = False
         self._marker_click_tolerance_px = 9.0
-        self.setMinimumHeight(24)
-        self.setMaximumHeight(24)
+        self.setMinimumHeight(32)
+        self.setMaximumHeight(32)
 
     def set_duration_ms(self, duration_ms: int) -> None:
         self._duration_ms = max(1, int(duration_ms))
@@ -34,6 +36,18 @@ class MarkerProgressBar(QWidget):
     def set_markers_ms(self, markers_ms: list[int]) -> None:
         cleaned = sorted({max(0, min(int(v), self._duration_ms)) for v in markers_ms})
         self._markers_ms = cleaned
+        self.update()
+
+    def set_detection_markers_ms(
+        self,
+        *,
+        standard_markers_ms: list[int],
+        fast_markers_ms: list[int],
+    ) -> None:
+        standard_cleaned = sorted({max(0, min(int(v), self._duration_ms)) for v in standard_markers_ms})
+        fast_cleaned = sorted({max(0, min(int(v), self._duration_ms)) for v in fast_markers_ms})
+        self._warning_standard_markers_ms = standard_cleaned
+        self._warning_fast_markers_ms = fast_cleaned
         self.update()
 
     def set_marker_alert(self, *, active_marker_ms: int | None, flash_on: bool) -> None:
@@ -78,10 +92,26 @@ class MarkerProgressBar(QWidget):
         painter.setPen(QPen(border_color, 1.6))
         painter.drawRoundedRect(track_rect, 4, 4)
 
+        warning_y = track_rect.y() + 6.0
+        for marker_ms in self._warning_standard_markers_ms:
+            marker_ratio = max(0.0, min(1.0, marker_ms / float(max(1, self._duration_ms))))
+            x = track_rect.x() + track_rect.width() * marker_ratio
+            painter.setBrush(QColor("#ff6b6b"))
+            painter.setPen(QPen(QColor("#2b1010"), 1.0))
+            painter.drawEllipse(QPointF(x, warning_y), 3.6, 3.6)
+
+        for marker_ms in self._warning_fast_markers_ms:
+            marker_ratio = max(0.0, min(1.0, marker_ms / float(max(1, self._duration_ms))))
+            x = track_rect.x() + track_rect.width() * marker_ratio
+            painter.setBrush(QColor("#ffb347"))
+            painter.setPen(QPen(QColor("#2b1b10"), 1.0))
+            painter.drawEllipse(QPointF(x, warning_y), 3.6, 3.6)
+
+        user_marker_y = track_rect.bottom() - 6.0
         for marker_ms in self._markers_ms:
             marker_ratio = max(0.0, min(1.0, marker_ms / float(max(1, self._duration_ms))))
             x = track_rect.x() + track_rect.width() * marker_ratio
-            y = track_rect.center().y()
+            y = user_marker_y
             is_active = self._active_marker_ms is not None and marker_ms == int(self._active_marker_ms)
             marker_color = QColor("#ff5c5c") if is_active else QColor("#c8d9f2")
             painter.setBrush(marker_color)

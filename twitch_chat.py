@@ -342,19 +342,12 @@ class TwitchBot:
             return False
             
         try:
-            # Send a minimal ping to test connection
-            self.sock.settimeout(1)
+            # Probe the connection without changing the timeout used by listen().
             self.sock.send(b"PING :tmi.twitch.tv\r\n")
             return True
         except:
             self.connected = False
             return False
-        finally:
-            if self.sock:
-                try:
-                    self.sock.settimeout(None)
-                except:
-                    pass
 
     def send_message(self, message, max_total_seconds=None):
         """Send message with automatic reconnection on failure"""
@@ -388,14 +381,11 @@ class TwitchBot:
                     if not self.sock:
                         continue
                         
-                    timeout_seconds = 5
                     if deadline_monotonic is not None:
                         remaining = deadline_monotonic - time.monotonic()
                         if remaining <= 0:
                             logger.warning("Send window expired before socket send")
                             return False
-                        timeout_seconds = max(0.2, min(timeout_seconds, remaining))
-                    self.sock.settimeout(timeout_seconds)
                     message_bytes = f"PRIVMSG {self.channel} :{message}\r\n".encode('utf-8')
                     self.sock.send(message_bytes)
                     
@@ -411,12 +401,6 @@ class TwitchBot:
             except Exception as e:
                 logger.error(f"Unexpected error sending message: {e}")
                 self.connected = False
-            finally:
-                if self.sock:
-                    try:
-                        self.sock.settimeout(None)
-                    except:
-                        pass
         
         logger.error("Failed to send message after all attempts")
         return False
@@ -427,22 +411,27 @@ class TwitchBot:
             return
             
         try:
+            # Use a consistent read timeout. Send paths must not mutate the
+            # shared socket timeout while this thread is blocked in recv().
             self.sock.settimeout(1)
+            buffer = b""
             while self.connected and (should_continue is None or should_continue()):
                 try:
                     data = self.sock.recv(2048)
                     if not data:
                         break
-                        
-                    message = data.decode('utf-8', errors='ignore')
-                    
-                    # Handle PING requests
-                    if message.startswith('PING'):
-                        self.sock.send(b"PONG :tmi.twitch.tv\r\n")
-                        continue
-                        
-                    if callback:
-                        callback(message)
+                    buffer += data
+                    while b"\r\n" in buffer:
+                        raw_line, buffer = buffer.split(b"\r\n", 1)
+                        if not raw_line:
+                            continue
+                        message = raw_line.decode('utf-8', errors='ignore')
+                        if message.startswith('PING'):
+                            payload = message[4:].lstrip()
+                            self.sock.send(f"PONG {payload}\r\n".encode('utf-8'))
+                            continue
+                        if callback:
+                            callback(message + "\r\n")
                         
                 except socket.timeout:
                     continue  # Normal timeout, keep listening
@@ -459,13 +448,14 @@ class TwitchBot:
         with self.connection_lock:
             self.connected = False
             if self.sock:
+                sock = self.sock
+                self.sock = None
                 try:
-                    self.sock.send(f"PART {self.channel}\r\n".encode('utf-8'))
-                    self.sock.close()
-                except:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
                     pass
                 finally:
-                    self.sock = None
+                    sock.close()
                     
             logger.info("Disconnected from Twitch")
 

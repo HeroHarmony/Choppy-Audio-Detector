@@ -112,24 +112,24 @@ APPROACHES = {
 
 # Alert configuration
 ALERT_CONFIG = {
-    'detections_for_alert': 6,      # Number of detections needed to trigger alert
+    'detections_for_alert': 4,      # Number of detections needed to trigger alert
     'alert_cooldown_ms': resolve_alert_cooldown_ms(),  # Minimum time between alerts (milliseconds)
-    'detection_window_seconds': 120, # Time window to count detections in
-    'confidence_threshold': 70,     # Minimum confidence for counting detection
-    'stream_start_warmup_ignore_seconds': 3.0, # Ignore startup/reopen transients for this long
+    'detection_window_seconds': 180, # Time window to count detections in
+    'confidence_threshold': 66,     # Minimum confidence for counting detection
+    'stream_start_warmup_ignore_seconds': 1.5, # Ignore startup/reopen transients for this long
     'baseline_clean_lock_seconds': 10.0, # Clean-audio dwell required before baseline lock
     'baseline_min_rms_samples': 80, # Minimum qualifying RMS samples before baseline lock
     'baseline_rms_cv_max': 0.85,    # Maximum RMS coefficient-of-variation at lock
-    'clean_audio_reset_seconds': 60, # Seconds of clean audio to reset episode
-    'event_dedup_seconds': 0.9,     # Suppress duplicate hits from one burst
-    'fast_alert_burst_detections': 4,    # Fast path for obvious glitches
-    'fast_alert_window_seconds': 15,     # Time window for fast path
-    'fast_alert_min_confidence': 75,     # Confidence required for fast path
+    'clean_audio_reset_seconds': 180, # Seconds of clean audio to reset episode
+    'event_dedup_seconds': 0.6,     # Suppress duplicate hits from one burst
+    'fast_alert_burst_detections': 2,    # Fast path for obvious glitches
+    'fast_alert_window_seconds': 20,     # Time window for fast path
+    'fast_alert_min_confidence': 68,     # Confidence required for fast path
     'log_possible_glitches': True,       # Show occasional low-confidence hints
     'possible_log_min_confidence': 0.70, # Only log stronger low-confidence hits
     'possible_log_interval_seconds': 10.0,# Throttle repeated "possible" logs
     'enable_subtle_modulation_promotion': False,  # Experimental subtle ambient promotion path
-    'enable_burst_episode_promotion': False,      # Experimental sparse burst-episode promotion path
+    'enable_burst_episode_promotion': True,      # Experimental sparse burst-episode promotion path
     'max_alert_age_seconds': 15.0,       # Drop stale queued alerts
     'max_alert_send_window_seconds': 8.0,# Give up on sending if retries exceed this window
     'twitch_send_failures_for_pause': 3, # Consecutive send failures before pausing
@@ -154,7 +154,7 @@ THRESHOLDS = {
     'min_audio_level': 0.005,      # Minimum RMS to even analyze
     'max_normal_gaps': 2,          # Max gaps allowed in normal audio
     'suspicious_gap_count': 7,     # Tuned baseline: higher gap count required
-    'silence_guardrail_cap': 0.72,  # Max confidence for uncorroborated silence-only hits
+    'silence_guardrail_cap': 0.76,  # Max confidence for uncorroborated silence-only hits
     'silence_extreme_ratio': 0.92,  # Extreme silence ratio escape hatch
     'silence_extreme_gap_ms': 800,  # Extreme max-gap escape hatch
     'silence_extreme_gap_count_offset': 2,  # Extra gaps above suspicious count for escape hatch
@@ -162,14 +162,14 @@ THRESHOLDS = {
     'silence_persistence_require_modulation_hit': True,  # Require modulation hit for persistence promotion
     'burst_promotion_require_modulation_hit': True,  # Require modulation hit for burst-cluster promotion
     'long_window_sparse_promotion_require_modulation_hit': True,  # Require modulation hit for long-window sparse promotion
-    'burst_promotion_uncorroborated_cap': 0.75,  # Tuned cap for uncorroborated burst promotion
-    'long_window_sparse_uncorroborated_cap': 0.75,  # Tuned cap for uncorroborated long-window sparse promotion
+    'burst_promotion_uncorroborated_cap': 0.78,  # Tuned cap for uncorroborated burst promotion
+    'long_window_sparse_uncorroborated_cap': 0.78,  # Tuned cap for uncorroborated long-window sparse promotion
     'burst_episode_window_seconds': 8.0,  # Rolling horizon for sparse burst-episode evidence
     'burst_episode_hits_required': 5,  # Distinct burst hits needed in episode horizon
     'burst_episode_min_conf': 0.68,  # Lower bound for near-threshold burst candidates
     'burst_episode_max_conf': 0.75,  # Upper bound (exclusive) for near-threshold burst candidates
     'burst_episode_min_gap_ms': 500,  # Minimum max-gap signal for burst-episode candidate
-    'burst_episode_max_density_per_second': 0.55,  # Reject dense continuous patterns (speech/ambience)
+    'burst_episode_max_density_per_second': 2,  # Reject dense continuous patterns (speech/ambience)
     'burst_episode_promotion_conf': 0.76,  # Promoted confidence when burst-episode evidence passes
     'burst_episode_max_span_seconds': 3.0,  # Require promoted burst episodes to remain time-compact
     'burst_episode_guard_window_seconds': 20.0,  # Guard horizon for burst-episode candidate volume

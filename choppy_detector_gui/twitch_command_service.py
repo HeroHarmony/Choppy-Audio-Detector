@@ -52,7 +52,11 @@ class TwitchCommandService:
         self._rebuild_followup_serial_by_user: dict[str, int] = {}
 
     def start(self) -> None:
-        if self.running or not self.settings.chat_commands.chat_commands_enabled:
+        if (
+            self.running
+            or (self.thread is not None and self.thread.is_alive())
+            or not self.settings.chat_commands.chat_commands_enabled
+        ):
             return
         try:
             from twitch_chat import TwitchBot
@@ -74,8 +78,11 @@ class TwitchCommandService:
         self.running = False
         if self.bot:
             self.bot.disconnect()
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=3.0)
+        thread = self.thread
+        if thread and thread.is_alive():
+            thread.join(timeout=3.0)
+            if thread.is_alive():
+                return
         self.thread = None
         self.bot = None
 
@@ -174,7 +181,7 @@ class TwitchCommandService:
                     user=message.username,
                     reason="unauthorized",
                 )
-                return
+                continue
 
             self.emit("chat_commands.accepted", user=message.username, action=command.action)
             self.file_logger.log(

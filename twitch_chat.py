@@ -56,7 +56,7 @@ _configure_logger()
 class TwitchBot:
     def __init__(self, channel=None, username=None, token=None):
         self.server = 'irc.chat.twitch.tv'
-        self.port = 6667
+        self.port = 6697
         self.secure_port = 6697
         self.connected_server = self.server
         self.connected_port = self.port
@@ -155,10 +155,10 @@ class TwitchBot:
                         self.connected = False
                         return False
                     timeout_seconds = max(0.5, min(timeout_seconds, remaining))
-                endpoints = [
-                    (self.server, self.port, False),
-                    (self.server, self.secure_port, True),
-                ]
+                # Twitch chat credentials must never be sent over plaintext IRC.
+                # Keep TLS certificate and hostname verification enabled, and fail
+                # closed if the secure endpoint cannot be reached.
+                endpoints = [(self.server, self.secure_port, True)]
                 connection_errors = []
                 self.sock = None
                 selected_host = self.server

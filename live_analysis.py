@@ -409,7 +409,7 @@ class BalancedChoppyDetector:
     def emit_event(self, event_type, **payload):
         if self.event_callback:
             try:
-                self.event_callback(event_type, payload)
+                self.event_callback(event_type, **payload)
             except Exception:
                 pass
 

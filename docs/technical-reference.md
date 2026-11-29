@@ -78,18 +78,18 @@ When using `live_analysis.py` directly, these dictionaries control behavior.
 
 ```python
 ALERT_CONFIG = {
-    "detections_for_alert": 6,
+    "detections_for_alert": 4,
     "alert_cooldown_ms": 60000,
-    "detection_window_seconds": 90,
-    "confidence_threshold": 70,
-    "clean_audio_reset_seconds": 60,
+    "detection_window_seconds": 180,
+    "confidence_threshold": 66,
+    "clean_audio_reset_seconds": 180,
 }
 ```
 
 - `detections_for_alert`: Detections needed before an alert is sent.
 - `alert_cooldown_ms`: Minimum time between alerts.
 - `detection_window_seconds`: Window for counting recent detections.
-- `confidence_threshold`: Minimum confidence percentage to count a detection.
+- `confidence_threshold`: Minimum score for an already accepted detection to count toward an alert. Window admission has a separate, fixed 75% gate after burst promotions. Setting this alert-history filter below 75 does not admit lower-scoring windows. These scores are heuristic values, not calibrated probabilities.
 - `clean_audio_reset_seconds`: Clean-audio duration before a new episode starts.
 
 ### Production Timing

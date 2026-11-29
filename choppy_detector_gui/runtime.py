@@ -19,7 +19,7 @@ import numpy as np
 
 from .audio_devices import AudioDeviceInfo, device_label_for_portaudio_index, list_audio_devices
 from .file_logging import AppFileLogger
-from .settings import AppSettings, save_settings
+from .settings import AppSettings, DEFAULT_ALERT_CONFIG, save_settings
 
 
 RuntimeEventHandler = Callable[[str, dict[str, Any]], None]
@@ -109,17 +109,8 @@ class DetectorRuntime:
 
             import live_analysis
 
-            configured_window_ms = int(
-                self.settings.advanced_alert_config.get("production_window_ms", live_analysis.production_window_ms())
-            )
-            configured_step_ms = int(
-                self.settings.advanced_alert_config.get("production_step_ms", live_analysis.production_step_ms())
-            )
-            live_analysis.configure_production_timing(configured_window_ms, configured_step_ms)
-            live_analysis.APPROACHES.update(self.settings.detection_methods)
-            live_analysis.THRESHOLDS.update(self.settings.advanced_thresholds)
-            live_analysis.ALERT_CONFIG.update(self.settings.advanced_alert_config)
-            live_analysis.ALERT_CONFIG["alert_cooldown_ms"] = self.settings.alert_cooldown_ms
+            alert_config = dict(self.settings.advanced_alert_config)
+            alert_config["alert_cooldown_ms"] = self.settings.alert_cooldown_ms
 
             device = self.selected_device()
             if device and not device.is_monitorable:
@@ -139,6 +130,9 @@ class DetectorRuntime:
                 event_callback=self.emit,
                 alert_templates=self.settings.alert_templates,
                 file_logger=self.file_logger,
+                alert_config=alert_config,
+                thresholds=dict(self.settings.advanced_thresholds),
+                approaches=dict(self.settings.detection_methods),
             )
             self.thread = threading.Thread(
                 target=self._run_detector,
@@ -546,8 +540,6 @@ class DetectorRuntime:
         if detector is None or not running:
             return snapshot
 
-        import live_analysis
-
         with detector.lock:
             sample_rate = int(getattr(detector, "sample_rate", 0) or 0)
             stream_channels = int(getattr(detector, "stream_channels", 0) or 0)
@@ -559,6 +551,13 @@ class DetectorRuntime:
             last_alert_time = float(getattr(detector, "last_alert_time", 0.0) or 0.0)
             twitch_enabled = bool(getattr(detector, "twitch_enabled", False))
             twitch_bot = getattr(detector, "twitch_bot", None)
+            detector_alert_config = getattr(detector, "alert_config", None)
+            if isinstance(detector_alert_config, dict):
+                alert_cfg = dict(detector_alert_config)
+            else:
+                alert_cfg = dict(DEFAULT_ALERT_CONFIG)
+                alert_cfg.update(self.settings.advanced_alert_config)
+                alert_cfg["alert_cooldown_ms"] = self.settings.alert_cooldown_ms
 
         levels = self.latest_audio_levels() or {"peak_dbfs": -120.0, "rms_dbfs": -120.0, "timestamp": 0.0}
         callback_age = max(0.0, now - last_callback_at) if last_callback_at > 0 else None
@@ -574,7 +573,6 @@ class DetectorRuntime:
             std = float(np.std(np.asarray(rms_history, dtype=np.float64)))
             rms_cv = std / (mean + 1e-12) if mean > 0 else None
 
-        alert_cfg = live_analysis.ALERT_CONFIG
         threshold = float(alert_cfg.get("confidence_threshold", 70))
         detection_window_seconds = float(alert_cfg.get("detection_window_seconds", 120))
         fast_window_seconds = float(alert_cfg.get("fast_alert_window_seconds", 15))

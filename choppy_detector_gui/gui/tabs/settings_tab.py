@@ -5,6 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -18,6 +20,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from choppy_detector_gui.alert_presets import POST_TO_CHAT_KEYS, PRESET_LABELS
+from choppy_detector_gui.gui.widgets.collapsible_section import CollapsibleSection
 
 
 def build_settings_tab(window) -> None:
@@ -40,46 +45,61 @@ def build_settings_tab(window) -> None:
     columns = QHBoxLayout()
     group_title_style = "QGroupBox { font-size: 19px; font-weight: 600; }"
 
-    general_group = QGroupBox("General")
+    # --- Alerts: the two things most people change -------------------------------
+    alerts_group = QGroupBox("Alerts")
+    alerts_group.setStyleSheet(group_title_style)
+    alerts_layout = QVBoxLayout(alerts_group)
+    alerts_layout.setSpacing(8)
+    sensitivity_row = QHBoxLayout()
+    sensitivity_row.addWidget(QLabel("Sensitivity"))
+    window.alert_sensitivity = QComboBox()
+    for key in ("low", "normal", "high", "custom"):
+        window.alert_sensitivity.addItem(PRESET_LABELS[key], key)
+    window.alert_sensitivity.setMinimumWidth(160)
+    sensitivity_row.addWidget(window.alert_sensitivity)
+    sensitivity_row.addStretch(1)
+    alerts_layout.addLayout(sensitivity_row)
+    window.alert_sensitivity_hint = QLabel("")
+    window.alert_sensitivity_hint.setWordWrap(True)
+    window.alert_sensitivity_hint.setStyleSheet("color: #bdbdbd;")
+    alerts_layout.addWidget(window.alert_sensitivity_hint)
+
+    post_label = QLabel("Post to chat when:")
+    post_label.setStyleSheet("font-weight: 600; margin-top: 6px;")
+    alerts_layout.addWidget(post_label)
+    window.post_to_chat_checkboxes = {}
+    for key, label in POST_TO_CHAT_KEYS:
+        checkbox = QCheckBox(label)
+        window.post_to_chat_checkboxes[key] = checkbox
+        alerts_layout.addWidget(checkbox)
+    post_hint = QLabel("Unticked alerts still show in the app and logs; they just don't post. Single brief dropouts never post.")
+    post_hint.setWordWrap(True)
+    post_hint.setStyleSheet("color: #bdbdbd;")
+    alerts_layout.addWidget(post_hint)
+
+    cooldown_row = QHBoxLayout()
+    cooldown_row.addWidget(QLabel("Minimum time between chat alerts"))
+    window.alert_cooldown_minutes = QDoubleSpinBox()
+    window.alert_cooldown_minutes.setRange(0.5, 60.0)
+    window.alert_cooldown_minutes.setSingleStep(0.5)
+    window.alert_cooldown_minutes.setDecimals(1)
+    window.alert_cooldown_minutes.setSuffix(" min")
+    cooldown_row.addWidget(window.alert_cooldown_minutes)
+    cooldown_row.addStretch(1)
+    alerts_layout.addLayout(cooldown_row)
+
+    # --- Startup and appearance ---------------------------------------------------
+    general_group = QGroupBox("Startup and Appearance")
     general_group.setStyleSheet(group_title_style)
     general_form = QFormLayout(general_group)
-    window.auto_restart_minutes = QSpinBox()
-    window.auto_restart_minutes.setRange(5, 1440)
-    general_form.addRow("Auto-restart minutes", window.auto_restart_minutes)
-    window.auto_start_monitoring = QCheckBox("Start monitoring on app start")
-    general_form.addRow("Auto-start monitoring", window.auto_start_monitoring)
-    window.obs_auto_connect_on_launch = QCheckBox("Start websocket on app start")
-    general_form.addRow("Auto-connect OBS", window.obs_auto_connect_on_launch)
-    window.obs_auto_connect_retry_enabled = QCheckBox("5 retries, 60 sec cooldown")
-    general_form.addRow("OBS auto-connect retry", window.obs_auto_connect_retry_enabled)
-
-    window.alert_cooldown_ms = QSpinBox()
-    window.alert_cooldown_ms.setRange(1000, 3600000)
-    window.alert_cooldown_ms.setSingleStep(1000)
-    general_form.addRow("Alert cooldown ms", window.alert_cooldown_ms)
-
-    window.logs_enabled = QCheckBox("Write log files")
-    general_form.addRow("Logs", window.logs_enabled)
-    window.log_window_retention_minutes = QSpinBox()
-    window.log_window_retention_minutes.setRange(1, 10080)
-    window.log_window_retention_minutes.setSuffix(" min")
-    general_form.addRow("Log window retention", window.log_window_retention_minutes)
-    window.keep_preview_while_monitoring = QCheckBox("Keep Preview Running")
-    general_form.addRow("Preview mode", window.keep_preview_while_monitoring)
-    window.dark_mode_enabled = QCheckBox("Enable dark mode")
-    general_form.addRow("Theme", window.dark_mode_enabled)
-    window.enable_clip_capture_buffer = QCheckBox("Enable !choppy clip rolling capture")
-    general_form.addRow("Clip capture buffer", window.enable_clip_capture_buffer)
-    window.smooth_preview_meter = QCheckBox("Smooth preview animation")
-    general_form.addRow("Meter smoothing", window.smooth_preview_meter)
-    window.preview_meter_fps = QSpinBox()
-    window.preview_meter_fps.setRange(5, 60)
-    general_form.addRow("Preview meter FPS", window.preview_meter_fps)
-
-    window.log_directory = QLineEdit()
-    window.log_directory.setPlaceholderText("Leave blank for ./Log")
-    window.log_directory.setMinimumWidth(220)
-    general_form.addRow("Log directory", window.log_directory)
+    window.auto_start_monitoring = QCheckBox("Start monitoring when the app opens")
+    general_form.addRow(window.auto_start_monitoring)
+    window.obs_auto_connect_on_launch = QCheckBox("Connect to OBS when the app opens")
+    general_form.addRow(window.obs_auto_connect_on_launch)
+    window.obs_auto_connect_retry_enabled = QCheckBox("Retry the OBS connection (5 tries, 60 s apart)")
+    general_form.addRow(window.obs_auto_connect_retry_enabled)
+    window.dark_mode_enabled = QCheckBox("Dark mode")
+    general_form.addRow(window.dark_mode_enabled)
 
     twitch_group = QGroupBox("Twitch Connection")
     twitch_group.setStyleSheet(group_title_style)
@@ -112,9 +132,14 @@ def build_settings_tab(window) -> None:
     oauth_link.setStyleSheet("color: #7db8ff;")
     twitch_layout.addWidget(oauth_link)
 
-    commands_group = QGroupBox("Chat Commands and Permissions")
-    commands_group.setStyleSheet(group_title_style)
-    commands_form = QFormLayout(commands_group)
+    commands_section = CollapsibleSection(
+        "Chat Commands and Permissions", expanded=False, title_style="font-size: 19px;"
+    )
+    window.chat_commands_section = commands_section
+    commands_body = QWidget()
+    commands_form = QFormLayout(commands_body)
+    commands_form.setContentsMargins(0, 0, 0, 0)
+    commands_section.add_widget(commands_body)
     window.start_command = QLineEdit()
     window.stop_command = QLineEdit()
     window.restart_command = QLineEdit()
@@ -175,12 +200,13 @@ def build_settings_tab(window) -> None:
     commands_form.addRow("Command responses", window.send_command_responses)
 
     left_col = QVBoxLayout()
+    left_col.addWidget(alerts_group)
     left_col.addWidget(general_group)
-    left_col.addWidget(twitch_group)
     left_col.addStretch(1)
 
     right_col = QVBoxLayout()
-    right_col.addWidget(commands_group)
+    right_col.addWidget(twitch_group)
+    right_col.addWidget(commands_section)
     right_col.addStretch(1)
 
     columns.addLayout(left_col, 1)

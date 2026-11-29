@@ -8,7 +8,6 @@ from choppy_detector_gui.settings import normalize_twitch_username
 def apply_settings_to_controls(window) -> None:
     window.auto_restart_minutes.setValue(window.settings.auto_restart_minutes)
     window.auto_start_monitoring.setChecked(window.settings.auto_start_monitoring)
-    window.alert_cooldown_ms.setValue(window.settings.alert_cooldown_ms)
     window.twitch_channel.setText(window.settings.twitch_channel)
     window.twitch_bot_username.setText(window.settings.twitch_bot_username)
     window.twitch_oauth_token.setText(window.settings.twitch_oauth_token)
@@ -41,7 +40,6 @@ def apply_settings_to_controls(window) -> None:
 def collect_settings_from_controls(window) -> None:
     window.settings.auto_restart_minutes = window.auto_restart_minutes.value()
     window.settings.auto_start_monitoring = window.auto_start_monitoring.isChecked()
-    window.settings.alert_cooldown_ms = window.alert_cooldown_ms.value()
     window.settings.twitch_channel = window.twitch_channel.text().strip().lstrip("#")
     window.settings.twitch_bot_username = window.twitch_bot_username.text().strip()
     window.settings.twitch_oauth_token = window.twitch_oauth_token.text().strip()
@@ -79,7 +77,6 @@ def settings_dirty(window) -> bool:
         (
             window.auto_restart_minutes.value() != window.settings.auto_restart_minutes,
             window.auto_start_monitoring.isChecked() != window.settings.auto_start_monitoring,
-            window.alert_cooldown_ms.value() != window.settings.alert_cooldown_ms,
             window.twitch_channel.text().strip().lstrip("#") != window.settings.twitch_channel,
             window.twitch_bot_username.text().strip() != window.settings.twitch_bot_username,
             window.twitch_oauth_token.text().strip() != window.settings.twitch_oauth_token,

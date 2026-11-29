@@ -19,7 +19,13 @@ import math
 import traceback
 warnings.filterwarnings('ignore')
 
+from choppy_detector_gui.audio_buffer import AudioRingBuffer
 from choppy_detector_gui.alert_templates import AlertTemplates, severity_for_detection_count
+from choppy_detector_gui.micro_dropouts import (
+    DropoutRateConfig,
+    DropoutRateTracker,
+    StreamingMicroDropoutFinder,
+)
 from choppy_detector_gui.audio_devices import (
     get_hostapi_name,
     infer_obs_monitoring_device,
@@ -134,6 +140,14 @@ ALERT_CONFIG = {
     'max_alert_send_window_seconds': 8.0,# Give up on sending if retries exceed this window
     'twitch_send_failures_for_pause': 3, # Consecutive send failures before pausing
     'twitch_send_pause_seconds': 60.0,   # Circuit-breaker pause window
+    'post_standard_alerts': True,              # Standard window path may post to chat
+    'post_fast_alerts': True,                  # Fast-burst path may post to chat
+    'enable_dropout_rate_alerts': True,        # Alert when brief dropouts come in a burst
+    'dropout_burst_window_seconds': 20.0,      # Burst window
+    'dropout_burst_min_count': 15,             # Dropouts in the burst window to alert (45/min)
+    'enable_dropout_sustained_alerts': True,   # Softer alert when dropouts stay frequent
+    'dropout_sustained_window_seconds': 180.0, # Sustained window
+    'dropout_sustained_min_count': 45,         # Dropouts in the sustained window (15/min)
 }
 
 STREAM_START_WARMUP_IGNORE_SECONDS = 3.0
@@ -212,6 +226,7 @@ THRESHOLDS = {
     'modulation_mid_silence_max_silence_ratio': 0.55,  # Maximum silence ratio allowed for mid-silence modulation promotion
     'modulation_mid_silence_max_gap_count': 0,  # Maximum silence-gap count for mid-silence modulation promotion
     'modulation_mid_silence_promotion_conf': 0.76,  # Promoted confidence for mid-silence modulation pattern
+    'modulation_mid_silence_min_freq_hz': 17.0,  # Ignore band-edge (15-17 Hz) peaks for mid-silence promotion
     'modulation_burst_min_strength': 8.5,  # Minimum modulation strength for repeated modulation-burst promotion
     'modulation_burst_min_depth': 0.44,  # Minimum modulation depth for repeated modulation-burst promotion
     'modulation_burst_min_concentration': 0.20,  # Minimum modulation concentration for repeated modulation-burst promotion
@@ -312,7 +327,26 @@ class BalancedChoppyDetector:
         event_callback=None,
         alert_templates=None,
         file_logger=None,
+        alert_config=None,
+        thresholds=None,
+        approaches=None,
+        clock=None,
     ):
+        self._clock = clock or time_module.time
+        self.alert_config = dict(ALERT_CONFIG)
+        self.alert_config.update(alert_config or {})
+        self.thresholds = dict(THRESHOLDS)
+        self.thresholds.update(thresholds or {})
+        self.approaches = dict(APPROACHES)
+        self.approaches.update(approaches or {})
+        self.window_ms = max(100, int(round(float(
+            self.alert_config.get("production_window_ms", production_window_ms())
+        ))))
+        self.window_seconds = self.window_ms / 1000.0
+        self.analysis_step_seconds = max(10, int(round(float(
+            self.alert_config.get("production_step_ms", production_step_ms())
+        )))) / 1000.0
+        self._reset_window_state()
         self.volume_report_interval_sec = 10
         self._volume_report_started = False
         self._last_volume_report_time = 0.0
@@ -323,10 +357,10 @@ class BalancedChoppyDetector:
         self.sample_rate = int(SAMPLE_RATE)
         self.stream_channels = 1
         self.device_info = None
-        self.audio_buffer = deque(maxlen=int(self.sample_rate * BUFFER_DURATION))
+        self.audio_buffer = AudioRingBuffer(int(self.sample_rate * self.window_seconds))
         self.clip_capture_enabled = bool(clip_capture_enabled)
         self.clip_capture_buffer_seconds = max(5.0, float(clip_capture_buffer_seconds or 35.0))
-        self.clip_audio_buffer = deque(maxlen=int(self.sample_rate * self.clip_capture_buffer_seconds))
+        self.clip_audio_buffer = AudioRingBuffer(int(self.sample_rate * self.clip_capture_buffer_seconds))
         self.running = False
         self.lock = threading.Lock()
         self.audio_device = audio_device
@@ -363,9 +397,16 @@ class BalancedChoppyDetector:
         self.last_alert_time = 0
         self.total_detections = 0
         self.total_alerts_sent = 0
-        self.last_clean_time = time.time()  # Track when audio was last clean
+        self.last_clean_time = self._clock()  # Track when audio was last clean
         self.current_episode_started = False  # Track if we're in a glitch episode
         self.last_detection_event_time = 0.0  # De-dup rapid repeats from same burst
+        # Dropout-rate alerts: brief dropouts are counted; only bursts reach chat.
+        self.dropout_rate_config = DropoutRateConfig.from_alert_config(self.alert_config)
+        self.dropout_tracker = DropoutRateTracker(self.dropout_rate_config)
+        self._dropout_finder = None
+        self._dropout_pending = []
+        self.total_micro_dropouts = 0
+        self._last_dropout_rate_alert_time = -1e9
         self.last_detection_signature = ""
         self.last_dedup_log_time = 0.0
         self.last_possible_glitch_log_time = 0.0
@@ -386,7 +427,7 @@ class BalancedChoppyDetector:
         self.last_detection_traceback = ""
         self.detection_thread = None
         self.stream_warmup_ignore_seconds = float(
-            ALERT_CONFIG.get('stream_start_warmup_ignore_seconds', STREAM_START_WARMUP_IGNORE_SECONDS)
+            self.alert_config.get('stream_start_warmup_ignore_seconds', STREAM_START_WARMUP_IGNORE_SECONDS)
         )
         self.stream_warmup_until = 0.0
         self.alert_queue = Queue(maxsize=32)
@@ -398,13 +439,13 @@ class BalancedChoppyDetector:
         self._twitch_send_paused_until = 0.0
 
     def _baseline_clean_lock_seconds(self) -> float:
-        return max(2.0, float(ALERT_CONFIG.get('baseline_clean_lock_seconds', BASELINE_CLEAN_LOCK_SECONDS)))
+        return max(2.0, float(self.alert_config.get('baseline_clean_lock_seconds', BASELINE_CLEAN_LOCK_SECONDS)))
 
     def _baseline_min_rms_samples(self) -> int:
-        return max(5, int(ALERT_CONFIG.get('baseline_min_rms_samples', BASELINE_MIN_RMS_SAMPLES)))
+        return max(5, int(self.alert_config.get('baseline_min_rms_samples', BASELINE_MIN_RMS_SAMPLES)))
 
     def _baseline_rms_cv_max(self) -> float:
-        return max(0.05, float(ALERT_CONFIG.get('baseline_rms_cv_max', 1.0)))
+        return max(0.05, float(self.alert_config.get('baseline_rms_cv_max', 1.0)))
 
     def emit_event(self, event_type, **payload):
         if self.event_callback:
@@ -430,8 +471,8 @@ class BalancedChoppyDetector:
         self.device_info = None
 
         if self.audio_device is None:
-            self.audio_buffer = deque(maxlen=int(self.sample_rate * BUFFER_DURATION))
-            self.clip_audio_buffer = deque(maxlen=int(self.sample_rate * self.clip_capture_buffer_seconds))
+            self.audio_buffer = AudioRingBuffer(int(self.sample_rate * self.window_seconds))
+            self.clip_audio_buffer = AudioRingBuffer(int(self.sample_rate * self.clip_capture_buffer_seconds))
             return
 
         try:
@@ -448,8 +489,8 @@ class BalancedChoppyDetector:
 
             self.input_channel_index = min(self.input_channel_index, max_input_channels - 1)
             self.stream_channels = max(1, self.input_channel_index + 1)
-            self.audio_buffer = deque(maxlen=int(self.sample_rate * BUFFER_DURATION))
-            self.clip_audio_buffer = deque(maxlen=int(self.sample_rate * self.clip_capture_buffer_seconds))
+            self.audio_buffer = AudioRingBuffer(int(self.sample_rate * self.window_seconds))
+            self.clip_audio_buffer = AudioRingBuffer(int(self.sample_rate * self.clip_capture_buffer_seconds))
         except Exception as e:
             print(
                 f"[{self._timestamp()}] [WARN] Could not load selected device defaults: {e}. "
@@ -458,8 +499,8 @@ class BalancedChoppyDetector:
             self.sample_rate = int(SAMPLE_RATE)
             self.input_channel_index = 0
             self.stream_channels = 1
-            self.audio_buffer = deque(maxlen=int(self.sample_rate * BUFFER_DURATION))
-            self.clip_audio_buffer = deque(maxlen=int(self.sample_rate * self.clip_capture_buffer_seconds))
+            self.audio_buffer = AudioRingBuffer(int(self.sample_rate * self.window_seconds))
+            self.clip_audio_buffer = AudioRingBuffer(int(self.sample_rate * self.clip_capture_buffer_seconds))
 
     def set_clip_capture_enabled(self, enabled: bool) -> None:
         with self.lock:
@@ -477,12 +518,10 @@ class BalancedChoppyDetector:
             available_samples = len(self.clip_audio_buffer)
             if available_samples <= 0:
                 return None
-            capture = np.asarray(self.clip_audio_buffer, dtype=np.float32)
-            if available_samples > requested_samples:
-                capture = capture[-requested_samples:]
+            capture = self.clip_audio_buffer.snapshot(requested_samples)
             baseline_rms = float(self.get_baseline_rms())
             return {
-                "audio": capture.copy(),
+                "audio": capture,
                 "sample_rate": sample_rate,
                 "clip_seconds_requested": requested_seconds,
                 "clip_seconds_actual": float(len(capture) / sample_rate),
@@ -506,7 +545,7 @@ class BalancedChoppyDetector:
             sample_rate = int(max(1, self.sample_rate))
             samples = int(len(self.clip_audio_buffer))
             callback_age = (
-                max(0.0, time_module.time() - float(self.last_audio_callback_time or 0.0))
+                max(0.0, self._clock() - float(self.last_audio_callback_time or 0.0))
                 if self.last_audio_callback_time > 0
                 else None
             )
@@ -567,13 +606,13 @@ class BalancedChoppyDetector:
         )
         self.twitch_connection_thread.start()
 
-    def queue_twitch_alert(self, detection_count, time_span_minutes, is_first_alert):
+    def queue_twitch_alert(self, detection_count, time_span_minutes, is_first_alert, severity=None):
         """Queue alert delivery so network work never blocks detection."""
         if not self.twitch_enabled or not self.twitch_bot:
             return False
 
         key = "first" if is_first_alert else "ongoing"
-        now_ts = time_module.time()
+        now_ts = self._clock()
         existing = self._pending_alert_by_key.get(key)
         if existing is not None:
             # Coalesce while pending: keep the newest/highest-severity snapshot.
@@ -602,6 +641,7 @@ class BalancedChoppyDetector:
                 'is_first_alert': is_first_alert,
                 'queued_at': now_ts,
                 'coalesce_key': key,
+                'severity': severity,
             }
             self.alert_queue.put_nowait(payload)
             self._pending_alert_by_key[key] = payload
@@ -628,9 +668,9 @@ class BalancedChoppyDetector:
                     pending = self._pending_alert_by_key.get(coalesce_key)
                     if pending is payload:
                         self._pending_alert_by_key.pop(coalesce_key, None)
-                queued_at = float(payload.get('queued_at', time_module.time()))
-                age_seconds = max(0.0, time_module.time() - queued_at)
-                max_alert_age_seconds = float(ALERT_CONFIG.get('max_alert_age_seconds', 15.0))
+                queued_at = float(payload.get('queued_at', self._clock()))
+                age_seconds = max(0.0, self._clock() - queued_at)
+                max_alert_age_seconds = float(self.alert_config.get('max_alert_age_seconds', 15.0))
                 if age_seconds > max_alert_age_seconds:
                     print(
                         f"[{self._timestamp()}] [WARN] Dropping stale Twitch alert "
@@ -653,6 +693,7 @@ class BalancedChoppyDetector:
                     payload['time_span_minutes'],
                     payload['is_first_alert'],
                     queued_at=queued_at,
+                    severity=payload.get('severity'),
                 )
             except Exception as e:
                 print(f"[{self._timestamp()}] [ERROR] Alert sender failure: {e}")
@@ -660,19 +701,19 @@ class BalancedChoppyDetector:
             finally:
                 self.alert_queue.task_done()
         
-    def establish_baseline(self, audio):
+    def establish_baseline(self, audio, current_time=None):
         """Learn what normal audio levels look like"""
         if self.baseline_stats['established_baseline']:
             # Freeze baseline after initial lock to avoid long-session drift.
             return
-        now = time_module.time()
+        now = self._clock() if current_time is None else current_time
         clean_lock_seconds = self._baseline_clean_lock_seconds()
         min_samples = self._baseline_min_rms_samples()
         baseline_cv_max = self._baseline_rms_cv_max()
         high_conf_recent_cutoff = now - clean_lock_seconds
         recent_high_conf = any(
             det['timestamp'] > high_conf_recent_cutoff
-            and float(det.get('confidence', 0.0) or 0.0) >= float(ALERT_CONFIG['confidence_threshold'])
+            and float(det.get('confidence', 0.0) or 0.0) >= float(self.alert_config['confidence_threshold'])
             for det in self.detection_history
         )
         if recent_high_conf:
@@ -689,7 +730,7 @@ class BalancedChoppyDetector:
                     self.baseline_stats['last_blocked_at'] = now
             return
         rms = np.sqrt(np.mean(audio**2))
-        if rms > THRESHOLDS['min_audio_level']:
+        if rms > self.thresholds['min_audio_level']:
             self.baseline_stats['rms_history'].append(float(rms))
             if not self.baseline_stats['learning_started_at']:
                 self.baseline_stats['learning_started_at'] = now
@@ -704,7 +745,7 @@ class BalancedChoppyDetector:
             if (now - float(self.baseline_stats.get('last_quiet_log_at') or 0.0)) >= 10.0:
                 print(
                     f"[{self._timestamp()}] Baseline waiting for audible input: "
-                    f"{self._format_volume(float(rms))} < min_audio_level={THRESHOLDS['min_audio_level']}"
+                    f"{self._format_volume(float(rms))} < min_audio_level={self.thresholds['min_audio_level']}"
                 )
                 self.baseline_stats['last_quiet_log_at'] = now
 
@@ -775,7 +816,7 @@ class BalancedChoppyDetector:
             self.baseline_stats['last_progress_log_at'] = 0.0
             self.baseline_stats['last_quiet_log_at'] = 0.0
             self.baseline_stats['last_unstable_log_at'] = 0.0
-            self.stream_warmup_until = time_module.time() + self.stream_warmup_ignore_seconds
+            self.stream_warmup_until = self._clock() + self.stream_warmup_ignore_seconds
         print(
             f"[{self._timestamp()}] Baseline rebuild requested ({reason}). "
             f"Learning will relock after {clean_lock_seconds:.0f}s clean audio."
@@ -813,15 +854,15 @@ class BalancedChoppyDetector:
         
         # Find actual gaps (consecutive silent samples)
         gaps = self.find_silence_gaps(audio, silence_threshold)
-        significant_gaps = [gap for gap in gaps if gap['duration_ms'] > THRESHOLDS['gap_duration_ms']]
+        significant_gaps = [gap for gap in gaps if gap['duration_ms'] > self.thresholds['gap_duration_ms']]
         
         # More sophisticated detection logic
-        has_many_gaps = len(significant_gaps) >= THRESHOLDS['suspicious_gap_count']
+        has_many_gaps = len(significant_gaps) >= self.thresholds['suspicious_gap_count']
         has_very_long_gaps = any(gap['duration_ms'] > 200 for gap in significant_gaps)
-        extreme_silence = silence_ratio > THRESHOLDS['silence_ratio']
+        extreme_silence = silence_ratio > self.thresholds['silence_ratio']
         
         # Only flag if we have clear signs of streaming problems
-        choppy = (has_many_gaps or has_very_long_gaps or extreme_silence) and rms > THRESHOLDS['min_audio_level']
+        choppy = (has_many_gaps or has_very_long_gaps or extreme_silence) and rms > self.thresholds['min_audio_level']
         
         return choppy, silence_ratio, significant_gaps
 
@@ -884,9 +925,9 @@ class BalancedChoppyDetector:
         # Find dramatic jumps up or down
         jumps = []
         for i in range(1, len(amp_ratios)):
-            if amplitudes[i-1] > THRESHOLDS['min_audio_level'] or amplitudes[i] > THRESHOLDS['min_audio_level']:
+            if amplitudes[i-1] > self.thresholds['min_audio_level'] or amplitudes[i] > self.thresholds['min_audio_level']:
                 jump_ratio = abs(amp_ratios[i] - amp_ratios[i-1])
-                if jump_ratio > THRESHOLDS['amplitude_jump']:
+                if jump_ratio > self.thresholds['amplitude_jump']:
                     jumps.append({
                         'position': i,
                         'ratio': jump_ratio,
@@ -906,12 +947,8 @@ class BalancedChoppyDetector:
             
         # Calculate envelope using moving RMS
         window_size = 256
-        envelope = []
-        
-        for i in range(0, len(audio) - window_size, window_size // 4):
-            window = audio[i:i + window_size]
-            rms = np.sqrt(np.mean(window**2))
-            envelope.append(rms)
+        windows = np.lib.stride_tricks.sliding_window_view(audio, window_size)[:-1:window_size // 4]
+        envelope = np.sqrt(np.mean(windows**2, axis=1))
         
         if len(envelope) < 4:
             return False, 0.0
@@ -937,7 +974,7 @@ class BalancedChoppyDetector:
                 next_amp > baseline_rms * 0.2):
                 
                 drop_ratio = prev_amp / (curr_amp + 1e-10)
-                if drop_ratio > THRESHOLDS['envelope_discontinuity']:
+                if drop_ratio > self.thresholds['envelope_discontinuity']:
                     discontinuities.append(drop_ratio)
         
         max_discontinuity = max(discontinuities, default=0.0)
@@ -952,16 +989,14 @@ class BalancedChoppyDetector:
 
         baseline_rms = self.get_baseline_rms()
         rms = np.sqrt(np.mean(audio**2))
-        if rms < max(THRESHOLDS['min_audio_level'], baseline_rms * 0.12):
+        if rms < max(self.thresholds['min_audio_level'], baseline_rms * 0.12):
             return False, 0.0, 0.0, 0.0, 0.0
 
         # Build a smooth amplitude envelope.
         window_size = 512
         hop = 128
-        envelope = []
-        for i in range(0, len(audio) - window_size, hop):
-            window = audio[i:i + window_size]
-            envelope.append(np.sqrt(np.mean(window**2)))
+        windows = np.lib.stride_tricks.sliding_window_view(audio, window_size)[:-1:hop]
+        envelope = np.sqrt(np.mean(windows**2, axis=1))
 
         if len(envelope) < 16:
             return False, 0.0, 0.0, 0.0, 0.0
@@ -980,8 +1015,8 @@ class BalancedChoppyDetector:
         freqs = np.fft.rfftfreq(len(centered), d=1.0 / env_sr)
 
         band_mask = (
-            (freqs >= THRESHOLDS['modulation_freq_min_hz']) &
-            (freqs <= THRESHOLDS['modulation_freq_max_hz'])
+            (freqs >= self.thresholds['modulation_freq_min_hz']) &
+            (freqs <= self.thresholds['modulation_freq_max_hz'])
         )
         if not np.any(band_mask):
             return False, 0.0, 0.0, modulation_depth, 0.0
@@ -997,26 +1032,26 @@ class BalancedChoppyDetector:
         peak_concentration = peak_power / band_total_power
 
         choppy = (
-            modulation_strength >= THRESHOLDS['modulation_strength'] and
-            modulation_depth >= THRESHOLDS['modulation_depth'] and
-            peak_concentration >= THRESHOLDS['modulation_peak_concentration']
+            modulation_strength >= self.thresholds['modulation_strength'] and
+            modulation_depth >= self.thresholds['modulation_depth'] and
+            peak_concentration >= self.thresholds['modulation_peak_concentration']
         )
         return choppy, modulation_strength, peak_freq_hz, modulation_depth, peak_concentration
 
-    def analyze_audio(self, audio):
+    def analyze_audio(self, audio, current_time=None):
         """Run enabled detection methods with focus on streaming glitches"""
         results = {}
         
         # Skip analysis if audio is too quiet
         rms = np.sqrt(np.mean(audio**2))
-        if rms < THRESHOLDS['min_audio_level']:
+        if rms < self.thresholds['min_audio_level']:
             return {}
         
         # Update baseline stats
-        self.establish_baseline(audio)
+        self.establish_baseline(audio, current_time=current_time)
         
         # Run enabled methods
-        if APPROACHES['silence_gaps']:
+        if self.approaches['silence_gaps']:
             choppy, score, gaps = self.silence_gaps_detector(audio)
             # In longer windows, bursty glitches can be diluted. Also test
             # half-windows and keep the strongest silence-gap signal.
@@ -1042,7 +1077,7 @@ class BalancedChoppyDetector:
                 'description': f"Silence ratio: {score:.1%}, {len(gaps)} gaps detected"
             }
             
-        if APPROACHES['amplitude_jumps']:
+        if self.approaches['amplitude_jumps']:
             choppy, score, jumps = self.amplitude_jumps_detector(audio)
             results['amplitude_jumps'] = {
                 'choppy': choppy, 
@@ -1051,7 +1086,7 @@ class BalancedChoppyDetector:
                 'description': f"Max jump: {score:.1f}x, {len(jumps)} jumps detected"
             }
             
-        if APPROACHES['envelope_discontinuity']:
+        if self.approaches['envelope_discontinuity']:
             choppy, score = self.envelope_discontinuity_detector(audio)
             results['envelope_discontinuity'] = {
                 'choppy': choppy, 
@@ -1059,7 +1094,7 @@ class BalancedChoppyDetector:
                 'description': f"Discontinuity score: {score:.1f}"
             }
 
-        if APPROACHES['amplitude_modulation']:
+        if self.approaches['amplitude_modulation']:
             choppy, score, peak_freq_hz, depth, peak_concentration = self.amplitude_modulation_detector(audio)
             results['amplitude_modulation'] = {
                 'choppy': choppy,
@@ -1090,7 +1125,7 @@ class BalancedChoppyDetector:
                     # More strict evaluation for silence gaps
                     gap_count = len(result.get('gaps', []))
                     silence_ratio = result['score']
-                    window_ms = int(getattr(self, "_analysis_window_ms", production_window_ms()) or production_window_ms())
+                    window_ms = int(getattr(self, "_analysis_window_ms", self.window_ms) or self.window_ms)
                     max_gap_ms = max(
                         (float(gap.get('duration_ms', 0.0)) for gap in result.get('gaps', [])),
                         default=0.0,
@@ -1100,7 +1135,7 @@ class BalancedChoppyDetector:
                     mod_strength = float(mod.get('score', 0.0) or 0.0)
                     mod_depth = float(mod.get('depth', 0.0) or 0.0)
                     mod_peak_concentration = float(mod.get('peak_concentration', 0.0) or 0.0)
-                    require_mod_hit = bool(THRESHOLDS.get('silence_require_modulation_hit', True))
+                    require_mod_hit = bool(self.thresholds.get('silence_require_modulation_hit', True))
                     mod_corroborated_strong = (
                         (mod_is_choppy or not require_mod_hit) and
                         mod_strength >= 5.0 and
@@ -1115,7 +1150,7 @@ class BalancedChoppyDetector:
                     )
                     
                     if silence_ratio > 0.8:  # Extreme silence
-                        if gap_count >= THRESHOLDS['suspicious_gap_count'] or mod_corroborated_strong:
+                        if gap_count >= self.thresholds['suspicious_gap_count'] or mod_corroborated_strong:
                             if (
                                 window_ms >= 1600
                                 and not mod_corroborated_strong
@@ -1132,7 +1167,7 @@ class BalancedChoppyDetector:
                             confidence += 0.70
                             reasons.append(f"High silence without corroboration ({silence_ratio:.1%})")
                     elif max_gap_ms >= 500.0:
-                        if gap_count >= THRESHOLDS['suspicious_gap_count'] or mod_corroborated_strong:
+                        if gap_count >= self.thresholds['suspicious_gap_count'] or mod_corroborated_strong:
                             confidence += 0.85
                             reasons.append(f"Severe long audio gap ({max_gap_ms:.0f}ms)")
                         elif mod_corroborated_medium and silence_ratio <= 0.80:
@@ -1143,7 +1178,7 @@ class BalancedChoppyDetector:
                         else:
                             confidence += 0.70
                             reasons.append(f"Isolated long audio gap ({max_gap_ms:.0f}ms)")
-                    elif gap_count >= THRESHOLDS['suspicious_gap_count']:
+                    elif gap_count >= self.thresholds['suspicious_gap_count']:
                         if (
                             window_ms >= 1600
                             and max_gap_ms < 350.0
@@ -1163,7 +1198,7 @@ class BalancedChoppyDetector:
                     elif max_gap_ms > 200.0:
                         confidence += 0.55
                         reasons.append("Long audio gap detected")
-                    elif silence_ratio >= (THRESHOLDS['silence_ratio'] + 0.03):
+                    elif silence_ratio >= (self.thresholds['silence_ratio'] + 0.03):
                         if mod_corroborated_strong:
                             confidence += 0.75
                             reasons.append(
@@ -1250,7 +1285,7 @@ class BalancedChoppyDetector:
         # without corroboration, except for truly extreme patterns.
         silence_result = results.get('silence_gaps', {}) if isinstance(results, dict) else {}
         if isinstance(silence_result, dict) and silence_result.get('choppy', False):
-            window_ms = int(getattr(self, "_analysis_window_ms", production_window_ms()) or production_window_ms())
+            window_ms = int(getattr(self, "_analysis_window_ms", self.window_ms) or self.window_ms)
             envelope_hit = bool(results.get('envelope_discontinuity', {}).get('choppy', False))
             gap_count = len(silence_result.get('gaps', []))
             silence_ratio = float(silence_result.get('score', 0.0) or 0.0)
@@ -1263,7 +1298,7 @@ class BalancedChoppyDetector:
             mod_depth = float(mod.get('depth', 0.0) or 0.0)
             mod_peak_concentration = float(mod.get('peak_concentration', 0.0) or 0.0)
             mod_is_choppy = bool(mod.get('choppy', False))
-            require_mod_hit = bool(THRESHOLDS.get('silence_require_modulation_hit', True))
+            require_mod_hit = bool(self.thresholds.get('silence_require_modulation_hit', True))
             mod_medium = (
                 (mod_is_choppy or not require_mod_hit) and
                 mod_strength >= 4.6 and
@@ -1271,15 +1306,15 @@ class BalancedChoppyDetector:
                 mod_peak_concentration >= 0.095
             )
             severe_uncorroborated = (
-                silence_ratio >= float(THRESHOLDS.get('silence_extreme_ratio', 0.92))
-                and max_gap_ms >= float(THRESHOLDS.get('silence_extreme_gap_ms', 800.0))
+                silence_ratio >= float(self.thresholds.get('silence_extreme_ratio', 0.92))
+                and max_gap_ms >= float(self.thresholds.get('silence_extreme_gap_ms', 800.0))
                 and gap_count >= max(
-                    int(THRESHOLDS['suspicious_gap_count']) + int(THRESHOLDS.get('silence_extreme_gap_count_offset', 2)),
+                    int(self.thresholds['suspicious_gap_count']) + int(self.thresholds.get('silence_extreme_gap_count_offset', 2)),
                     6,
                 )
             )
             if not envelope_hit and not mod_medium and not severe_uncorroborated:
-                guardrail_cap = float(THRESHOLDS.get('silence_guardrail_cap', 0.72))
+                guardrail_cap = float(self.thresholds.get('silence_guardrail_cap', 0.72))
                 if confidence > guardrail_cap:
                     confidence = guardrail_cap
                     if window_ms >= 1600:
@@ -1324,13 +1359,13 @@ class BalancedChoppyDetector:
             self.log_file_event("error", "twitch.connection_error", error=str(e))
             return False
 
-    def send_twitch_alert(self, detection_count, time_span_minutes, is_first_alert, queued_at=None):
+    def send_twitch_alert(self, detection_count, time_span_minutes, is_first_alert, queued_at=None, severity=None):
         """Send alert to Twitch chat"""
         if not self.twitch_enabled or not self.twitch_bot:
             return False
 
         try:
-            now_ts = time_module.time()
+            now_ts = self._clock()
             if now_ts < self._twitch_send_paused_until:
                 remaining = self._twitch_send_paused_until - now_ts
                 self.emit_event("twitch.send_paused", seconds_remaining=round(remaining, 2))
@@ -1350,13 +1385,14 @@ class BalancedChoppyDetector:
                 detection_count=detection_count,
                 time_span_minutes=time_span_minutes,
                 is_first_alert=is_first_alert,
-                confidence_threshold=ALERT_CONFIG['confidence_threshold'],
+                confidence_threshold=self.alert_config['confidence_threshold'],
                 device_name=device_name,
+                severity=severity,
             )
 
             if queued_at is not None:
-                age_seconds = max(0.0, time_module.time() - float(queued_at))
-                max_alert_age_seconds = float(ALERT_CONFIG.get('max_alert_age_seconds', 15.0))
+                age_seconds = max(0.0, self._clock() - float(queued_at))
+                max_alert_age_seconds = float(self.alert_config.get('max_alert_age_seconds', 15.0))
                 if age_seconds > max_alert_age_seconds:
                     print(
                         f"[{self._timestamp()}] [WARN] Skipping stale Twitch alert before send "
@@ -1376,7 +1412,7 @@ class BalancedChoppyDetector:
                     return False
 
             # Send to chat with a hard cutoff so stale alerts do not linger in retries.
-            max_alert_send_window_seconds = float(ALERT_CONFIG.get('max_alert_send_window_seconds', 8.0))
+            max_alert_send_window_seconds = float(self.alert_config.get('max_alert_send_window_seconds', 8.0))
             success = self.twitch_bot.send_message(
                 message,
                 max_total_seconds=max_alert_send_window_seconds,
@@ -1396,10 +1432,10 @@ class BalancedChoppyDetector:
                 print("[ERROR] Failed to send Twitch alert")
                 self.emit_event("alert.failed", message=message)
                 self.log_file_event("error", "alert.failed", message=message)
-                fail_limit = int(ALERT_CONFIG.get('twitch_send_failures_for_pause', 3))
-                pause_seconds = float(ALERT_CONFIG.get('twitch_send_pause_seconds', 60.0))
+                fail_limit = int(self.alert_config.get('twitch_send_failures_for_pause', 3))
+                pause_seconds = float(self.alert_config.get('twitch_send_pause_seconds', 60.0))
                 if self._twitch_send_fail_streak >= fail_limit:
-                    self._twitch_send_paused_until = time_module.time() + pause_seconds
+                    self._twitch_send_paused_until = self._clock() + pause_seconds
                     self.emit_event(
                         "twitch.send_circuit_open",
                         fail_streak=self._twitch_send_fail_streak,
@@ -1422,52 +1458,54 @@ class BalancedChoppyDetector:
             self.log_file_event("error", "alert.error", error=str(e))
             return False
 
-    def should_send_alert(self):
+    def should_send_alert(self, current_time=None):
         """Check if we should send a Twitch alert based on recent detections"""
-        current_time = time.time()
+        current_time = self._clock() if current_time is None else current_time
 
         # Check cooldown
         time_since_last_alert = current_time - self.last_alert_time
-        cooldown_seconds = ALERT_CONFIG['alert_cooldown_ms'] / 1000.0
+        cooldown_seconds = self.alert_config['alert_cooldown_ms'] / 1000.0
         if time_since_last_alert < cooldown_seconds:
             cooldown_remaining = cooldown_seconds - time_since_last_alert
             return False, 0, 0, cooldown_remaining, "cooldown", 0
 
         # Count recent high-confidence detections
-        cutoff_time = current_time - ALERT_CONFIG['detection_window_seconds']
+        cutoff_time = current_time - self.alert_config['detection_window_seconds']
         recent_detections = [
             det for det in self.detection_history
-            if det['timestamp'] > cutoff_time and det['confidence'] >= ALERT_CONFIG['confidence_threshold']
+            if det['timestamp'] > cutoff_time and det['confidence'] >= self.alert_config['confidence_threshold']
         ]
 
         detection_count = len(recent_detections)
-        time_span_minutes = ALERT_CONFIG['detection_window_seconds'] / 60
+        time_span_minutes = self.alert_config['detection_window_seconds'] / 60
 
-        if detection_count >= ALERT_CONFIG['detections_for_alert']:
+        post_standard = bool(self.alert_config.get('post_standard_alerts', True))
+        post_fast = bool(self.alert_config.get('post_fast_alerts', True))
+        if post_standard and detection_count >= self.alert_config['detections_for_alert']:
             return True, detection_count, time_span_minutes, 0, "standard_window", 0
 
         # Fast-burst path: trigger quickly when several strong primary detections
         # happen in a short period.
-        burst_cutoff_time = current_time - ALERT_CONFIG['fast_alert_window_seconds']
+        burst_cutoff_time = current_time - self.alert_config['fast_alert_window_seconds']
         burst_detections = [
             det for det in self.detection_history
             if (
                 det['timestamp'] > burst_cutoff_time and
-                det['confidence'] >= ALERT_CONFIG['fast_alert_min_confidence'] and
+                det['confidence'] >= self.alert_config['fast_alert_min_confidence'] and
                 det.get('primary_hit', False)
             )
         ]
         burst_count = len(burst_detections)
-        burst_time_span_minutes = ALERT_CONFIG['fast_alert_window_seconds'] / 60
-        if burst_count >= ALERT_CONFIG['fast_alert_burst_detections']:
+        burst_time_span_minutes = self.alert_config['fast_alert_window_seconds'] / 60
+        if post_fast and burst_count >= self.alert_config['fast_alert_burst_detections']:
             return True, burst_count, burst_time_span_minutes, 0, "fast_burst", burst_count
 
         return False, detection_count, time_span_minutes, 0, "threshold_pending", burst_count
 
-    def record_detection(self, confidence, reasons, primary_hit):
+    def record_detection(self, confidence, reasons, primary_hit, current_time=None):
         """Record a detection for alert tracking"""
         self.detection_history.append({
-            'timestamp': time.time(),
+            'timestamp': self._clock() if current_time is None else current_time,
             'confidence': confidence,
             'reasons': reasons,
             'primary_hit': primary_hit,
@@ -1480,15 +1518,15 @@ class BalancedChoppyDetector:
             return
             
         # Use the EXACT same logic as the detection counter
-        cutoff_time = current_time - ALERT_CONFIG['clean_audio_reset_seconds']
+        cutoff_time = current_time - self.alert_config['clean_audio_reset_seconds']
         recent_detections = [
             det for det in self.detection_history
-            if det['timestamp'] > cutoff_time and det['confidence'] >= ALERT_CONFIG['confidence_threshold']
+            if det['timestamp'] > cutoff_time and det['confidence'] >= self.alert_config['confidence_threshold']
         ]
         
         # If no recent high-confidence detections, reset episode
         if len(recent_detections) == 0:
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] No high-confidence detections in last {ALERT_CONFIG['clean_audio_reset_seconds']}s - episode reset")
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] No high-confidence detections in last {self.alert_config['clean_audio_reset_seconds']}s - episode reset")
             self.current_episode_started = False
 
     def audio_callback(self, indata, frames, time, status):
@@ -1505,10 +1543,12 @@ class BalancedChoppyDetector:
                 else:
                     audio_data = indata
                 self.audio_buffer.extend(audio_data)
+                if self.dropout_rate_config.any_enabled:
+                    self._dropout_pending.append(np.array(audio_data, dtype=np.float32, copy=True))
                 if self.clip_capture_enabled:
                     self.clip_audio_buffer.extend(np.asarray(audio_data, dtype=np.float32))
 
-            current_time = time_module.time()
+            current_time = self._clock()
             self.last_audio_callback_time = current_time
             if self.audio_stale_active:
                 stale_seconds = max(0.0, current_time - self.audio_stale_started_at)
@@ -1549,42 +1589,916 @@ class BalancedChoppyDetector:
             self.emit_event("audio.callback_error", error=str(e), count=self.audio_callback_errors)
             self.log_file_event("error", "audio.callback_error", error=str(e), count=self.audio_callback_errors)
 
+    def _reset_window_state(self):
+        """Reset the live/replay temporal evidence when a processing loop starts."""
+        self._last_window_detection_time = 0.0
+        self._silence_persistence_hits = deque(maxlen=32)
+        self._burst_cluster_hits = deque(maxlen=64)
+        self._long_window_sparse_burst_hits = deque(maxlen=64)
+        self._burst_episode_hits = deque(maxlen=128)
+        self._burst_episode_candidate_hits = deque(maxlen=256)
+        self._compact_silence_cluster_hits = deque(maxlen=64)
+        self._compact_silence_cluster_candidate_hits = deque(maxlen=128)
+        self._compact_silence_recent_silence_hits = deque(maxlen=256)
+        self._compact_silence_modulation_feature_hits = deque(maxlen=128)
+        self._subtle_sparse_hits = deque(maxlen=32)
+        self._subtle_sparse_candidate_hits = deque(maxlen=128)
+        self._modulation_burst_hits = deque(maxlen=64)
+        self._modulation_burst_candidate_hits = deque(maxlen=128)
+        self._recent_modulation_hits = deque(maxlen=64)
+        self._subtle_modulation_hits = deque(maxlen=96)
+
+    def process_audio_window(self, audio, current_time):
+        """Run the shared stateful decision path on one window and timestamp.
+
+        The caller owns scheduling. Repeated windows and the existing 500 ms
+        cooldown are preserved; this method performs no network delivery.
+        """
+        decision = {
+            "results": {}, "confidence": 0.0, "reasons": "", "methods": [],
+            "primary_hit": False, "accepted": False, "duplicate": False,
+            "skipped_reason": None,
+        }
+        if current_time - self._last_window_detection_time < 0.5:
+            decision["skipped_reason"] = "cooldown"
+            return decision
+        if current_time < self.stream_warmup_until:
+            decision["skipped_reason"] = "warmup"
+            return decision
+        # Analyze audio
+        results = self.analyze_audio(audio, current_time=current_time)
+
+        # Assess confidence
+        self._analysis_window_ms = int(round((len(audio) / float(self.sample_rate or 1)) * 1000.0))
+        confidence, reasons = self.assess_glitch_confidence(results)
+        silence_result = results.get('silence_gaps', {}) if isinstance(results, dict) else {}
+        silence_choppy = bool(silence_result.get('choppy', False))
+        silence_ratio = float(silence_result.get('score', 0.0) or 0.0)
+        silence_gaps = silence_result.get('gaps', []) if isinstance(silence_result, dict) else []
+        silence_gap_count = len(silence_gaps)
+        silence_max_gap_ms = max(
+            (float(gap.get('duration_ms', 0.0) or 0.0) for gap in silence_gaps),
+            default=0.0,
+        )
+        mod_result = results.get('amplitude_modulation', {}) if isinstance(results, dict) else {}
+        mod_strength = float(mod_result.get('score', 0.0) or 0.0)
+        mod_depth = float(mod_result.get('depth', 0.0) or 0.0)
+        mod_peak_concentration = float(mod_result.get('peak_concentration', 0.0) or 0.0)
+        mod_peak_freq_hz = float(mod_result.get('peak_freq_hz', 0.0) or 0.0)
+        mod_hit_required_for_persistence = bool(
+            self.thresholds.get('silence_persistence_require_modulation_hit', True)
+        )
+        envelope_hit = bool(results.get('envelope_discontinuity', {}).get('choppy', False))
+        modulation_hit = bool(results.get('amplitude_modulation', {}).get('choppy', False))
+        persistence_promoted = False
+        burst_episode_promoted = False
+        subtle_sparse_promoted = False
+        modulation_mid_silence_promoted = False
+        modulation_burst_promoted = False
+        subtle_modulation_promoted = False
+        severe_silence_ratio = max(float(self.thresholds['silence_ratio']) + 0.08, 0.68)
+        severe_gap_pattern = (
+            silence_ratio >= severe_silence_ratio
+            and silence_max_gap_ms >= 250.0
+            and silence_gap_count >= 2
+        )
+        extreme_gap_pattern = silence_ratio >= 0.85 and silence_max_gap_ms >= 500.0
+        modulation_gap_pattern = (
+            silence_max_gap_ms >= 500.0
+            and float(results.get('amplitude_modulation', {}).get('score', 0.0) or 0.0) >= 4.8
+            and float(results.get('amplitude_modulation', {}).get('depth', 0.0) or 0.0) >= 0.50
+            and float(results.get('amplitude_modulation', {}).get('peak_concentration', 0.0) or 0.0) >= 0.16
+        )
+        if modulation_hit:
+            self._recent_modulation_hits.append(current_time)
+        recent_mod_window_seconds = max(
+            0.1, float(self.thresholds.get('subtle_sparse_recent_mod_window_seconds', 1.5))
+        )
+        while self._recent_modulation_hits and (
+            current_time - self._recent_modulation_hits[0]
+        ) > recent_mod_window_seconds:
+            self._recent_modulation_hits.popleft()
+        persistence_block_long_window = (
+            int(getattr(self, "_analysis_window_ms", self.window_ms) or self.window_ms) >= 1600
+            and not modulation_hit
+            and (
+                silence_ratio >= 0.88 and silence_gap_count >= 2
+                or confidence >= 0.70
+            )
+        )
+        mod_corroborated_for_persistence = (
+            (modulation_hit or not mod_hit_required_for_persistence)
+            and
+            mod_strength >= 4.8
+            and mod_depth >= 0.50
+            and mod_peak_concentration >= 0.12
+        )
+        persistence_candidate = (
+            silence_choppy
+            and not envelope_hit
+            and 0.55 <= confidence < 0.75
+            and not persistence_block_long_window
+            and mod_corroborated_for_persistence
+            and (severe_gap_pattern or extreme_gap_pattern or modulation_gap_pattern)
+        )
+        while self._silence_persistence_hits and (current_time - self._silence_persistence_hits[0]) > 2.5:
+            self._silence_persistence_hits.popleft()
+        if persistence_candidate:
+            if not self._silence_persistence_hits or (current_time - self._silence_persistence_hits[-1]) >= 0.45:
+                self._silence_persistence_hits.append(current_time)
+        if len(self._silence_persistence_hits) >= 3:
+            if modulation_hit:
+                confidence = max(confidence, 0.80)
+                reasons = f"{reasons}; Persistent severe silence-gap pattern corroborated by modulation"
+            else:
+                confidence = max(confidence, 0.78)
+                reasons = f"{reasons}; Persistent severe silence-gap pattern"
+            persistence_promoted = True
+
+        # Cluster lift: repeated near-threshold burst windows (common in real glitch bursts).
+        burst_candidate = (
+            silence_choppy
+            and not envelope_hit
+            and 0.64 <= confidence < 0.75
+            and 0.52 <= silence_ratio <= 0.85
+            and silence_gap_count <= 2
+            and mod_strength >= 4.3
+            and mod_depth >= 0.45
+        )
+        burst_require_mod_hit = bool(self.thresholds.get('burst_promotion_require_modulation_hit', True))
+        burst_is_corroborated = modulation_hit or not burst_require_mod_hit
+        while self._burst_cluster_hits and (current_time - self._burst_cluster_hits[0]) > 2.2:
+            self._burst_cluster_hits.popleft()
+        if burst_candidate and burst_is_corroborated:
+            if not self._burst_cluster_hits or (current_time - self._burst_cluster_hits[-1]) >= 0.12:
+                self._burst_cluster_hits.append(current_time)
+        if len(self._burst_cluster_hits) >= 3:
+            if burst_is_corroborated:
+                confidence = max(confidence, 0.77)
+                reasons = f"{reasons}; Repeated near-threshold burst cluster"
+            else:
+                confidence = min(
+                    max(confidence, 0.74),
+                    float(self.thresholds.get('burst_promotion_uncorroborated_cap', 0.74)),
+                )
+                reasons = f"{reasons}; Uncorroborated burst cluster capped"
+
+        # 2000ms micro-lift for sparse-gap burst clusters.
+        # Target: recover long-window bursty glitches (Sample 7 style) without
+        # reintroducing long-window speech false positives.
+        long_window_sparse_candidate = (
+            int(getattr(self, "_analysis_window_ms", self.window_ms) or self.window_ms) >= 1600
+            and silence_choppy
+            and not envelope_hit
+            and 0.66 <= confidence < 0.75
+            and 0.52 <= silence_ratio <= 0.85
+            and silence_max_gap_ms >= 600.0
+            and mod_strength >= 4.0
+            and mod_depth >= 0.45
+            and mod_peak_concentration >= 0.05
+        )
+        long_window_sparse_require_mod_hit = bool(
+            self.thresholds.get('long_window_sparse_promotion_require_modulation_hit', True)
+        )
+        long_window_sparse_corroborated = modulation_hit or not long_window_sparse_require_mod_hit
+        while self._long_window_sparse_burst_hits and (current_time - self._long_window_sparse_burst_hits[0]) > 2.8:
+            self._long_window_sparse_burst_hits.popleft()
+        if long_window_sparse_candidate and long_window_sparse_corroborated:
+            if (
+                not self._long_window_sparse_burst_hits
+                or (current_time - self._long_window_sparse_burst_hits[-1]) >= 0.15
+            ):
+                self._long_window_sparse_burst_hits.append(current_time)
+        if len(self._long_window_sparse_burst_hits) >= 2:
+            if long_window_sparse_corroborated:
+                confidence = max(confidence, 0.76)
+                reasons = f"{reasons}; Long-window sparse-gap burst cluster"
+            else:
+                confidence = min(
+                    max(confidence, 0.74),
+                    float(self.thresholds.get('long_window_sparse_uncorroborated_cap', 0.74)),
+                )
+                reasons = f"{reasons}; Uncorroborated long-window sparse cluster capped"
+
+        current_window_ms = int(
+            getattr(self, "_analysis_window_ms", self.window_ms) or self.window_ms
+        )
+        compact_silence_cluster_min_conf = float(
+            self.thresholds.get('compact_silence_cluster_min_conf', 0.68)
+        )
+        compact_silence_cluster_max_conf = float(
+            self.thresholds.get('compact_silence_cluster_max_conf', 0.75)
+        )
+        compact_silence_cluster_min_silence_ratio = float(
+            self.thresholds.get('compact_silence_cluster_min_silence_ratio', 0.70)
+        )
+        compact_silence_cluster_max_silence_ratio = float(
+            self.thresholds.get('compact_silence_cluster_max_silence_ratio', 0.82)
+        )
+        compact_silence_cluster_min_gap_ms = float(
+            self.thresholds.get('compact_silence_cluster_min_gap_ms', 500.0)
+        )
+        compact_silence_cluster_max_gap_count = max(
+            0, int(self.thresholds.get('compact_silence_cluster_max_gap_count', 1))
+        )
+        compact_silence_cluster_min_mod_strength = float(
+            self.thresholds.get('compact_silence_cluster_min_mod_strength', 3.8)
+        )
+        compact_silence_cluster_min_mod_depth = float(
+            self.thresholds.get('compact_silence_cluster_min_mod_depth', 0.90)
+        )
+        compact_silence_cluster_min_mod_concentration = float(
+            self.thresholds.get('compact_silence_cluster_min_mod_concentration', 0.10)
+        )
+        compact_silence_cluster_mod_halo_seconds = max(
+            0.1, float(self.thresholds.get('compact_silence_cluster_mod_halo_seconds', 1.0))
+        )
+        compact_silence_cluster_recent_mod_window_seconds = max(
+            compact_silence_cluster_mod_halo_seconds,
+            float(self.thresholds.get('compact_silence_cluster_recent_mod_window_seconds', 12.0))
+        )
+        compact_silence_cluster_recent_mod_min_hits = max(
+            1, int(self.thresholds.get('compact_silence_cluster_recent_mod_min_hits', 2))
+        )
+        compact_silence_cluster_recent_mod_max_hits = max(
+            compact_silence_cluster_recent_mod_min_hits,
+            int(self.thresholds.get('compact_silence_cluster_recent_mod_max_hits', 12))
+        )
+        compact_silence_cluster_recent_silence_window_seconds = max(
+            0.5, float(self.thresholds.get('compact_silence_cluster_recent_silence_window_seconds', 20.0))
+        )
+        compact_silence_cluster_recent_silence_max_hits = max(
+            1, int(self.thresholds.get('compact_silence_cluster_recent_silence_max_hits', 20))
+        )
+        compact_silence_cluster_hits_required = max(
+            2, int(self.thresholds.get('compact_silence_cluster_hits_required', 2))
+        )
+        compact_silence_cluster_max_span_seconds = max(
+            0.1, float(self.thresholds.get('compact_silence_cluster_max_span_seconds', 2.0))
+        )
+        compact_silence_cluster_guard_window_seconds = max(
+            5.0, float(self.thresholds.get('compact_silence_cluster_guard_window_seconds', 20.0))
+        )
+        compact_silence_cluster_guard_max_candidates = max(
+            2, int(self.thresholds.get('compact_silence_cluster_guard_max_candidates', 24))
+        )
+        compact_silence_cluster_promotion_conf = float(
+            self.thresholds.get('compact_silence_cluster_promotion_conf', 0.76)
+        )
+        compact_modulation_window_hit = (
+            mod_strength >= compact_silence_cluster_min_mod_strength
+            and mod_depth >= compact_silence_cluster_min_mod_depth
+            and mod_peak_concentration >= compact_silence_cluster_min_mod_concentration
+        )
+        if compact_modulation_window_hit:
+            self._compact_silence_modulation_feature_hits.append(current_time)
+        while self._compact_silence_modulation_feature_hits and (
+            current_time - self._compact_silence_modulation_feature_hits[0]
+        ) > compact_silence_cluster_guard_window_seconds:
+            self._compact_silence_modulation_feature_hits.popleft()
+        compact_recent_modulation_count = sum(
+            1
+            for mod_time in self._compact_silence_modulation_feature_hits
+            if (current_time - mod_time) <= compact_silence_cluster_recent_mod_window_seconds
+        )
+        compact_modulation_corroborated = any(
+            abs(current_time - mod_time) <= compact_silence_cluster_mod_halo_seconds
+            for mod_time in self._compact_silence_modulation_feature_hits
+        )
+        compact_silence_cluster_base_candidate = (
+            current_window_ms < 1600
+            and silence_choppy
+            and not envelope_hit
+            and compact_silence_cluster_min_conf <= confidence < compact_silence_cluster_max_conf
+            and compact_silence_cluster_min_silence_ratio <= silence_ratio <= compact_silence_cluster_max_silence_ratio
+            and silence_max_gap_ms >= compact_silence_cluster_min_gap_ms
+            and silence_gap_count <= compact_silence_cluster_max_gap_count
+        )
+        while self._compact_silence_recent_silence_hits and (
+            current_time - self._compact_silence_recent_silence_hits[0]
+        ) > compact_silence_cluster_recent_silence_window_seconds:
+            self._compact_silence_recent_silence_hits.popleft()
+        if compact_silence_cluster_base_candidate:
+            if (
+                not self._compact_silence_recent_silence_hits
+                or (current_time - self._compact_silence_recent_silence_hits[-1]) >= 0.15
+            ):
+                self._compact_silence_recent_silence_hits.append(current_time)
+        compact_recent_silence_count = len(self._compact_silence_recent_silence_hits)
+        compact_recent_modulation_ok = (
+            compact_silence_cluster_recent_mod_min_hits
+            <= compact_recent_modulation_count
+            <= compact_silence_cluster_recent_mod_max_hits
+        )
+        compact_recent_silence_ok = (
+            compact_recent_silence_count <= compact_silence_cluster_recent_silence_max_hits
+        )
+        compact_silence_cluster_candidate = (
+            compact_silence_cluster_base_candidate
+            and compact_recent_silence_ok
+            and (compact_modulation_corroborated or compact_recent_modulation_ok)
+        )
+        while self._compact_silence_cluster_hits and (
+            current_time - self._compact_silence_cluster_hits[0]
+        ) > compact_silence_cluster_guard_window_seconds:
+            self._compact_silence_cluster_hits.popleft()
+        while self._compact_silence_cluster_candidate_hits and (
+            current_time - self._compact_silence_cluster_candidate_hits[0]
+        ) > compact_silence_cluster_guard_window_seconds:
+            self._compact_silence_cluster_candidate_hits.popleft()
+        if compact_silence_cluster_candidate:
+            if (
+                not self._compact_silence_cluster_candidate_hits
+                or (current_time - self._compact_silence_cluster_candidate_hits[-1]) >= 0.15
+            ):
+                self._compact_silence_cluster_candidate_hits.append(current_time)
+            if (
+                not self._compact_silence_cluster_hits
+                or (current_time - self._compact_silence_cluster_hits[-1]) >= 0.15
+            ):
+                self._compact_silence_cluster_hits.append(current_time)
+        if len(self._compact_silence_cluster_candidate_hits) > compact_silence_cluster_guard_max_candidates:
+            self._compact_silence_cluster_hits.clear()
+        compact_silence_cluster_hit_count = len(self._compact_silence_cluster_hits)
+        compact_silence_cluster_span_seconds = (
+            (self._compact_silence_cluster_hits[-1] - self._compact_silence_cluster_hits[0])
+            if compact_silence_cluster_hit_count >= 2
+            else 0.0
+        )
+        compact_silence_cluster_promoted = False
+        if (
+            compact_silence_cluster_candidate
+            and compact_recent_modulation_ok
+            and compact_recent_silence_ok
+            and len(self._compact_silence_cluster_candidate_hits) <= compact_silence_cluster_guard_max_candidates
+            and compact_silence_cluster_hit_count >= compact_silence_cluster_hits_required
+            and compact_silence_cluster_span_seconds <= compact_silence_cluster_max_span_seconds
+        ):
+            confidence = max(confidence, compact_silence_cluster_promotion_conf)
+            reasons = f"{reasons}; Compact repeated silence-gap burst"
+            compact_silence_cluster_promoted = True
+
+        modulation_mid_silence_min_strength = float(
+            self.thresholds.get('modulation_mid_silence_min_strength', 6.0)
+        )
+        modulation_mid_silence_min_depth = float(
+            self.thresholds.get('modulation_mid_silence_min_depth', 0.44)
+        )
+        modulation_mid_silence_min_concentration = float(
+            self.thresholds.get('modulation_mid_silence_min_concentration', 0.20)
+        )
+        modulation_mid_silence_min_silence_ratio = float(
+            self.thresholds.get('modulation_mid_silence_min_silence_ratio', 0.22)
+        )
+        modulation_mid_silence_max_silence_ratio = float(
+            self.thresholds.get('modulation_mid_silence_max_silence_ratio', 0.55)
+        )
+        modulation_mid_silence_max_gap_count = max(
+            0, int(self.thresholds.get('modulation_mid_silence_max_gap_count', 0))
+        )
+        modulation_mid_silence_promotion_conf = float(
+            self.thresholds.get('modulation_mid_silence_promotion_conf', 0.76)
+        )
+        # A peak in the lowest in-band bins is mostly slower, natural rhythm leaking in
+        # (game ambience, music, breathing), not dropout flutter.
+        modulation_mid_silence_min_freq_hz = float(
+            self.thresholds.get('modulation_mid_silence_min_freq_hz', 0.0)
+        )
+        modulation_mid_silence_candidate = (
+            current_window_ms < 1600
+            and not silence_choppy
+            and not envelope_hit
+            and modulation_hit
+            and modulation_mid_silence_min_silence_ratio <= silence_ratio <= modulation_mid_silence_max_silence_ratio
+            and silence_gap_count <= modulation_mid_silence_max_gap_count
+            and mod_strength >= modulation_mid_silence_min_strength
+            and mod_depth >= modulation_mid_silence_min_depth
+            and mod_peak_concentration >= modulation_mid_silence_min_concentration
+            and mod_peak_freq_hz >= modulation_mid_silence_min_freq_hz
+        )
+        if modulation_mid_silence_candidate:
+            confidence = max(confidence, modulation_mid_silence_promotion_conf)
+            reasons = f"{reasons}; Mid-silence modulation burst"
+            modulation_mid_silence_promoted = True
+
+        modulation_burst_min_strength = float(
+            self.thresholds.get('modulation_burst_min_strength', 8.5)
+        )
+        modulation_burst_min_depth = float(
+            self.thresholds.get('modulation_burst_min_depth', 0.44)
+        )
+        modulation_burst_min_concentration = float(
+            self.thresholds.get('modulation_burst_min_concentration', 0.20)
+        )
+        modulation_burst_max_silence_ratio = float(
+            self.thresholds.get('modulation_burst_max_silence_ratio', 0.35)
+        )
+        modulation_burst_max_gap_count = max(
+            0, int(self.thresholds.get('modulation_burst_max_gap_count', 1))
+        )
+        modulation_burst_window_seconds = max(
+            0.2, float(self.thresholds.get('modulation_burst_window_seconds', 2.8))
+        )
+        modulation_burst_hits_required = max(
+            2, int(self.thresholds.get('modulation_burst_hits_required', 3))
+        )
+        modulation_burst_spacing_seconds = max(
+            0.05, float(self.thresholds.get('modulation_burst_spacing_seconds', 0.18))
+        )
+        modulation_burst_guard_window_seconds = max(
+            modulation_burst_window_seconds,
+            float(self.thresholds.get('modulation_burst_guard_window_seconds', 20.0))
+        )
+        modulation_burst_guard_max_candidates = max(
+            modulation_burst_hits_required,
+            int(self.thresholds.get('modulation_burst_guard_max_candidates', 10))
+        )
+        modulation_burst_promotion_conf = float(
+            self.thresholds.get('modulation_burst_promotion_conf', 0.76)
+        )
+        modulation_burst_candidate = (
+            current_window_ms < 1600
+            and not silence_choppy
+            and not envelope_hit
+            and modulation_hit
+            and silence_ratio <= modulation_burst_max_silence_ratio
+            and silence_gap_count <= modulation_burst_max_gap_count
+            and mod_strength >= modulation_burst_min_strength
+            and mod_depth >= modulation_burst_min_depth
+            and mod_peak_concentration >= modulation_burst_min_concentration
+        )
+        while self._modulation_burst_hits and (
+            current_time - self._modulation_burst_hits[0]
+        ) > modulation_burst_window_seconds:
+            self._modulation_burst_hits.popleft()
+        while self._modulation_burst_candidate_hits and (
+            current_time - self._modulation_burst_candidate_hits[0]
+        ) > modulation_burst_guard_window_seconds:
+            self._modulation_burst_candidate_hits.popleft()
+        if modulation_burst_candidate:
+            if (
+                not self._modulation_burst_candidate_hits
+                or (current_time - self._modulation_burst_candidate_hits[-1]) >= modulation_burst_spacing_seconds
+            ):
+                self._modulation_burst_candidate_hits.append(current_time)
+            if (
+                not self._modulation_burst_hits
+                or (current_time - self._modulation_burst_hits[-1]) >= modulation_burst_spacing_seconds
+            ):
+                self._modulation_burst_hits.append(current_time)
+        if len(self._modulation_burst_candidate_hits) > modulation_burst_guard_max_candidates:
+            self._modulation_burst_hits.clear()
+        if (
+            modulation_burst_candidate
+            and len(self._modulation_burst_candidate_hits) <= modulation_burst_guard_max_candidates
+            and len(self._modulation_burst_hits) >= modulation_burst_hits_required
+        ):
+            confidence = max(confidence, modulation_burst_promotion_conf)
+            reasons = f"{reasons}; Repeated strong modulation burst"
+            modulation_burst_promoted = True
+
+        subtle_sparse_min_conf = float(self.thresholds.get('subtle_sparse_min_conf', 0.68))
+        subtle_sparse_max_conf = float(self.thresholds.get('subtle_sparse_max_conf', 0.75))
+        subtle_sparse_min_silence_ratio = float(self.thresholds.get('subtle_sparse_min_silence_ratio', 0.65))
+        subtle_sparse_max_silence_ratio = float(self.thresholds.get('subtle_sparse_max_silence_ratio', 0.82))
+        subtle_sparse_min_gap_ms = float(self.thresholds.get('subtle_sparse_min_gap_ms', 500.0))
+        subtle_sparse_hits_required = max(1, int(self.thresholds.get('subtle_sparse_hits_required', 2)))
+        subtle_sparse_max_span_seconds = max(
+            0.05, float(self.thresholds.get('subtle_sparse_max_span_seconds', 0.8))
+        )
+        subtle_sparse_guard_window_seconds = max(
+            5.0, float(self.thresholds.get('subtle_sparse_guard_window_seconds', 45.0))
+        )
+        subtle_sparse_guard_max_candidates = max(
+            1, int(self.thresholds.get('subtle_sparse_guard_max_candidates', 4))
+        )
+        subtle_sparse_promotion_conf = float(
+            self.thresholds.get('subtle_sparse_promotion_conf', 0.76)
+        )
+        subtle_sparse_candidate = (
+            current_window_ms < 1600
+            and silence_choppy
+            and not envelope_hit
+            and subtle_sparse_min_conf <= confidence < subtle_sparse_max_conf
+            and subtle_sparse_min_silence_ratio <= silence_ratio <= subtle_sparse_max_silence_ratio
+            and silence_max_gap_ms >= subtle_sparse_min_gap_ms
+            and bool(self._recent_modulation_hits)
+        )
+        while self._subtle_sparse_hits and (
+            current_time - self._subtle_sparse_hits[0]
+        ) > subtle_sparse_guard_window_seconds:
+            self._subtle_sparse_hits.popleft()
+        while self._subtle_sparse_candidate_hits and (
+            current_time - self._subtle_sparse_candidate_hits[0]
+        ) > subtle_sparse_guard_window_seconds:
+            self._subtle_sparse_candidate_hits.popleft()
+        if subtle_sparse_candidate:
+            if (
+                not self._subtle_sparse_candidate_hits
+                or (current_time - self._subtle_sparse_candidate_hits[-1]) >= 0.18
+            ):
+                self._subtle_sparse_candidate_hits.append(current_time)
+            if not self._subtle_sparse_hits or (current_time - self._subtle_sparse_hits[-1]) >= 0.18:
+                self._subtle_sparse_hits.append(current_time)
+        if len(self._subtle_sparse_candidate_hits) > subtle_sparse_guard_max_candidates:
+            self._subtle_sparse_hits.clear()
+        subtle_sparse_hit_count = len(self._subtle_sparse_hits)
+        subtle_sparse_span_seconds = (
+            (self._subtle_sparse_hits[-1] - self._subtle_sparse_hits[0]) if subtle_sparse_hit_count >= 2 else 0.0
+        )
+        if (
+            subtle_sparse_candidate
+            and len(self._subtle_sparse_candidate_hits) <= subtle_sparse_guard_max_candidates
+            and subtle_sparse_hit_count >= subtle_sparse_hits_required
+            and subtle_sparse_span_seconds <= subtle_sparse_max_span_seconds
+        ):
+            confidence = max(confidence, subtle_sparse_promotion_conf)
+            reasons = f"{reasons}; Subtle sparse low-ambient pattern"
+            subtle_sparse_promoted = True
+
+        if bool(self.alert_config.get('enable_burst_episode_promotion', False)):
+            episode_min_conf = float(self.thresholds.get('burst_episode_min_conf', 0.68))
+            episode_max_conf = float(self.thresholds.get('burst_episode_max_conf', 0.75))
+            episode_min_gap_ms = float(self.thresholds.get('burst_episode_min_gap_ms', 500.0))
+            episode_window_seconds = max(1.0, float(self.thresholds.get('burst_episode_window_seconds', 8.0)))
+            episode_hits_required = max(2, int(self.thresholds.get('burst_episode_hits_required', 5)))
+            episode_max_density = max(
+                0.05, float(self.thresholds.get('burst_episode_max_density_per_second', 0.55))
+            )
+            episode_promotion_conf = float(self.thresholds.get('burst_episode_promotion_conf', 0.76))
+            episode_max_span_seconds = max(
+                0.1, float(self.thresholds.get('burst_episode_max_span_seconds', 3.0))
+            )
+            episode_guard_window_seconds = max(
+                5.0, float(self.thresholds.get('burst_episode_guard_window_seconds', 20.0))
+            )
+            episode_guard_max_candidates = max(
+                4, int(self.thresholds.get('burst_episode_guard_max_candidates', 10))
+            )
+            episode_candidate = (
+                current_window_ms >= 1600
+                and
+                silence_choppy
+                and not envelope_hit
+                and episode_min_conf <= confidence < episode_max_conf
+                and silence_max_gap_ms >= episode_min_gap_ms
+            )
+            while self._burst_episode_hits and (current_time - self._burst_episode_hits[0]) > episode_window_seconds:
+                self._burst_episode_hits.popleft()
+            while self._burst_episode_candidate_hits and (
+                current_time - self._burst_episode_candidate_hits[0]
+            ) > episode_guard_window_seconds:
+                self._burst_episode_candidate_hits.popleft()
+            if episode_candidate:
+                if (
+                    not self._burst_episode_candidate_hits
+                    or (current_time - self._burst_episode_candidate_hits[-1]) >= 0.18
+                ):
+                    self._burst_episode_candidate_hits.append(current_time)
+                if not self._burst_episode_hits or (current_time - self._burst_episode_hits[-1]) >= 0.18:
+                    self._burst_episode_hits.append(current_time)
+            if len(self._burst_episode_candidate_hits) > episode_guard_max_candidates:
+                self._burst_episode_hits.clear()
+            hit_count = len(self._burst_episode_hits)
+            burst_span_seconds = (
+                (self._burst_episode_hits[-1] - self._burst_episode_hits[0]) if hit_count >= 2 else 0.0
+            )
+            density_per_second = hit_count / max(episode_window_seconds, 0.001)
+            if (
+                episode_candidate
+                and len(self._burst_episode_candidate_hits) <= episode_guard_max_candidates
+                and hit_count >= episode_hits_required
+                and burst_span_seconds <= episode_max_span_seconds
+                and density_per_second <= episode_max_density
+            ):
+                confidence = max(confidence, episode_promotion_conf)
+                reasons = f"{reasons}; Sparse burst-episode pattern"
+                burst_episode_promoted = True
+
+        if bool(self.alert_config.get('enable_subtle_modulation_promotion', False)):
+            # Subtle low-ambient path:
+            # Recover gradual/ambient glitch texture where hard gap detectors stay below threshold.
+            current_window_ms = int(
+                getattr(self, "_analysis_window_ms", self.window_ms) or self.window_ms
+            )
+            if current_window_ms >= 1600:
+                subtle_strength_min = 5.2
+                subtle_depth_min = 0.50
+                subtle_concentration_min = 0.10
+                subtle_hits_required = 2
+                subtle_window_seconds = 3.2
+                subtle_spacing_seconds = 0.18
+            else:
+                subtle_strength_min = 5.8
+                subtle_depth_min = 0.50
+                subtle_concentration_min = 0.16
+                subtle_hits_required = 3
+                subtle_window_seconds = 3.0
+                subtle_spacing_seconds = 0.12
+
+            subtle_candidate = (
+                not silence_choppy
+                and not envelope_hit
+                and 0.08 <= silence_ratio <= 0.55
+                and mod_strength >= subtle_strength_min
+                and mod_depth >= subtle_depth_min
+                and mod_peak_concentration >= subtle_concentration_min
+            )
+            while self._subtle_modulation_hits and (current_time - self._subtle_modulation_hits[0]) > subtle_window_seconds:
+                self._subtle_modulation_hits.popleft()
+            if subtle_candidate:
+                if (
+                    not self._subtle_modulation_hits
+                    or (current_time - self._subtle_modulation_hits[-1]) >= subtle_spacing_seconds
+                ):
+                    self._subtle_modulation_hits.append(current_time)
+            if len(self._subtle_modulation_hits) >= subtle_hits_required:
+                confidence = max(confidence, 0.76)
+                if reasons:
+                    reasons = f"{reasons}; Subtle low-ambient modulation cluster"
+                else:
+                    reasons = "Subtle low-ambient modulation cluster"
+                subtle_modulation_promoted = True
+
+        # De-duplicate repeated windows from the same glitch burst.
+        active_methods = tuple(sorted(method for method, result in results.items() if result.get('choppy')))
+        if persistence_promoted:
+            active_methods = tuple(sorted(set(active_methods) | {"silence_gaps_persistent"}))
+        if subtle_sparse_promoted:
+            active_methods = tuple(sorted(set(active_methods) | {"subtle_sparse_cluster"}))
+        if compact_silence_cluster_promoted:
+            active_methods = tuple(sorted(set(active_methods) | {"compact_silence_cluster"}))
+        if modulation_mid_silence_promoted:
+            active_methods = tuple(sorted(set(active_methods) | {"modulation_mid_silence_cluster"}))
+        if modulation_burst_promoted:
+            active_methods = tuple(sorted(set(active_methods) | {"modulation_burst_cluster"}))
+        if burst_episode_promoted:
+            active_methods = tuple(sorted(set(active_methods) | {"burst_episode_cluster"}))
+        if subtle_modulation_promoted:
+            active_methods = tuple(sorted(set(active_methods) | {"subtle_modulation_cluster"}))
+        current_signature = "|".join(active_methods)
+        decision.update(
+            results=results, confidence=confidence, reasons=reasons,
+            methods=list(active_methods),
+            primary_hit=any(results.get(name, {}).get("choppy", False)
+                            for name in ("silence_gaps", "envelope_discontinuity")),
+        )
+        self.recent_analysis_windows += 1
+        if results and 0 < confidence < 0.75:
+            self.recent_low_conf_hits += 1
+
+        if not results or confidence < 0.75:
+            if (
+                results and
+                confidence > 0 and
+                self.alert_config['log_possible_glitches'] and
+                confidence >= self.alert_config['possible_log_min_confidence']
+            ):
+                reason_key = reasons
+                should_log = (
+                    reason_key != self.last_possible_glitch_log_reason or
+                    (current_time - self.last_possible_glitch_log_time) >= self.alert_config['possible_log_interval_seconds']
+                )
+                if should_log:
+                    print(f"[{self._timestamp()}] Possible glitch (confidence: {confidence:.1%}) - {reasons}")
+                    self.last_possible_glitch_log_time = current_time
+                    self.last_possible_glitch_log_reason = reason_key
+            return decision
+
+        time_since_event = current_time - self.last_detection_event_time
+        if (
+            time_since_event < self.alert_config['event_dedup_seconds'] and
+            current_signature == self.last_detection_signature
+        ):
+            if current_time - self.last_dedup_log_time >= 5:
+                remaining = self.alert_config['event_dedup_seconds'] - time_since_event
+                print(f"    Duplicate glitch window suppressed ({remaining:.1f}s dedup remaining)")
+                self.last_dedup_log_time = current_time
+            self._last_window_detection_time = current_time
+            decision["duplicate"] = True
+            return decision
+        self.last_detection_event_time = current_time
+        self.last_detection_signature = current_signature
+
+        # Check for episode reset before recording the new detection
+        self.check_episode_reset(current_time)
+
+        primary_hit = any(
+            results.get(name, {}).get('choppy', False)
+            for name in ('silence_gaps', 'envelope_discontinuity')
+        )
+        self.record_detection(confidence * 100, reasons, primary_hit, current_time=current_time)
+
+        active_methods = [
+            method for method, result in results.items() if result.get('choppy')
+        ]
+        if persistence_promoted:
+            active_methods = sorted(set(active_methods) | {"silence_gaps_persistent"})
+        if subtle_sparse_promoted:
+            active_methods = sorted(set(active_methods) | {"subtle_sparse_cluster"})
+        if compact_silence_cluster_promoted:
+            active_methods = sorted(set(active_methods) | {"compact_silence_cluster"})
+        if burst_episode_promoted:
+            active_methods = sorted(set(active_methods) | {"burst_episode_cluster"})
+        if subtle_modulation_promoted:
+            active_methods = sorted(set(active_methods) | {"subtle_modulation_cluster"})
+        decision["event_methods"] = active_methods
+        decision["accepted"] = True
+        self._last_window_detection_time = current_time
+        return decision
+
+    def _publish_detection(self, decision, current_time):
+        results = decision["results"]
+        confidence = decision["confidence"]
+        reasons = decision["reasons"]
+        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        print(f"\n[{timestamp}] STREAMING GLITCH DETECTED!")
+        print(f"  Confidence: {confidence:.1%}")
+        print(f"  Reasons: {reasons}")
+        device_name = (
+            self.device_info.get('name')
+            if isinstance(self.device_info, dict)
+            else str(self.audio_device)
+        )
+        active_methods = decision["event_methods"]
+        should_alert, detection_count, time_span, cooldown_remaining, alert_path, burst_count = self.should_send_alert(current_time=current_time)
+        self.emit_event(
+            "glitch.detected",
+            confidence=round(confidence * 100, 1),
+            reasons=reasons,
+            methods=active_methods,
+            device=device_name,
+            detection_count=detection_count,
+            severity=severity_for_detection_count(int(detection_count)).strip("[]").lower(),
+        )
+        self.log_file_event(
+            "warn",
+            "glitch.detected",
+            confidence=round(confidence * 100, 1),
+            reasons=reasons,
+            methods=",".join(active_methods),
+            device=device_name,
+        )
+
+        for method, result in results.items():
+            if result['choppy']:
+                print(f"    {method}: {result.get('description', result['score'])}")
+
+        if should_alert:
+            if alert_path == "standard_window":
+                print(
+                    f"    Alert path: standard window "
+                    f"({detection_count}/{self.alert_config['detections_for_alert']} in "
+                    f"{self.alert_config['detection_window_seconds']}s)"
+                )
+            elif alert_path == "fast_burst":
+                print(
+                    f"    Alert path: fast burst "
+                    f"({burst_count}/{self.alert_config['fast_alert_burst_detections']} in "
+                    f"{self.alert_config['fast_alert_window_seconds']}s, "
+                    f">= {self.alert_config['fast_alert_min_confidence']}%)"
+                )
+            is_first_alert = not self.current_episode_started
+            if self.queue_twitch_alert(detection_count, time_span, is_first_alert):
+                self.last_alert_time = current_time
+                self.current_episode_started = True
+                print("    Twitch alert queued")
+                self.emit_event(
+                    "alert.queued",
+                    detection_count=detection_count,
+                    time_span_minutes=time_span,
+                    is_first_alert=is_first_alert,
+                )
+                self.log_file_event(
+                    "info",
+                    "alert.queued",
+                    detection_count=detection_count,
+                    time_span_minutes=f"{time_span:.1f}",
+                    is_first_alert=is_first_alert,
+                )
+        else:
+            if cooldown_remaining > 0:
+                cooldown_minutes = cooldown_remaining / 60.0
+                print(f"    Alert cooldown active (~{cooldown_minutes:.1f} min remaining)")
+            else:
+                print(
+                    f"    Recent detections: {detection_count}/{self.alert_config['detections_for_alert']} "
+                    f"(need {self.alert_config['detections_for_alert']} for alert)"
+                )
+                print(
+                    f"    Fast-burst detections: {burst_count}/{self.alert_config['fast_alert_burst_detections']} "
+                    f"(window {self.alert_config['fast_alert_window_seconds']}s)"
+                )
+
+
+    def _reset_dropout_finder(self):
+        with self.lock:
+            self._dropout_pending = []
+        self._dropout_finder = None
+
+    def _process_dropout_rate(self, current_time):
+        """Find brief dropouts in new audio; alert chat only on a burst or sustained rate."""
+        if not self.dropout_rate_config.any_enabled:
+            return
+        with self.lock:
+            pending = self._dropout_pending
+            self._dropout_pending = []
+        if not pending:
+            return
+        if self._dropout_finder is None or self._dropout_finder.sample_rate != int(self.sample_rate):
+            self._dropout_finder = StreamingMicroDropoutFinder(int(self.sample_rate))
+        new_dropouts = self._dropout_finder.feed(np.concatenate(pending))
+        if not new_dropouts:
+            return
+        for _start_sample, dropout in new_dropouts:
+            # The finder reports a dropout a few seconds after it happened; count it
+            # now so the rolling windows stay on one clock.
+            self.dropout_tracker.add(current_time)
+            self.total_micro_dropouts += 1
+            self.log_file_event(
+                "info",
+                "dropout.micro",
+                duration_ms=dropout.duration_ms,
+                depth_db=dropout.depth_db,
+            )
+        trigger = self.dropout_tracker.check(current_time)
+        if trigger is None:
+            return
+        cooldown_seconds = self.alert_config['alert_cooldown_ms'] / 1000.0
+        if current_time - self.last_alert_time < cooldown_seconds:
+            return
+        if current_time - self._last_dropout_rate_alert_time < cooldown_seconds:
+            # Also throttles the console/event when chat delivery is off.
+            return
+        self._last_dropout_rate_alert_time = current_time
+        per_minute = trigger.count * 60.0 / trigger.window_seconds
+        label = "burst" if trigger.path == "dropout_burst" else "sustained"
+        print(
+            f"\n[{self._timestamp()}] DROPOUT {label.upper()}: {trigger.count} brief dropouts in "
+            f"{trigger.window_seconds:.0f}s (~{per_minute:.0f}/min)"
+        )
+        self.emit_event(
+            "dropouts.rate_alert",
+            path=trigger.path,
+            count=trigger.count,
+            window_seconds=trigger.window_seconds,
+            per_minute=round(per_minute, 1),
+            severity=trigger.severity,
+        )
+        self.log_file_event(
+            "warn",
+            "dropouts.rate_alert",
+            path=trigger.path,
+            count=trigger.count,
+            window_seconds=trigger.window_seconds,
+            severity=trigger.severity,
+        )
+        is_first_alert = not self.current_episode_started
+        if self.queue_twitch_alert(
+            trigger.count,
+            trigger.window_seconds / 60.0,
+            is_first_alert,
+            severity=trigger.severity,
+        ):
+            self.last_alert_time = current_time
+            self.current_episode_started = True
+            print("    Twitch alert queued (dropout rate)")
+            self.emit_event(
+                "alert.queued",
+                detection_count=trigger.count,
+                time_span_minutes=trigger.window_seconds / 60.0,
+                is_first_alert=is_first_alert,
+                path=trigger.path,
+            )
+            self.log_file_event(
+                "info",
+                "alert.queued",
+                detection_count=trigger.count,
+                time_span_minutes=f"{trigger.window_seconds / 60.0:.1f}",
+                is_first_alert=is_first_alert,
+                path=trigger.path,
+            )
+
     def detection_loop(self):
         """Main detection loop with reasonable timing"""
-        last_detection_time = 0
-        detection_cooldown = 0.5  # Don't spam detections
-        silence_persistence_hits = deque(maxlen=32)
-        burst_cluster_hits = deque(maxlen=64)
-        long_window_sparse_burst_hits = deque(maxlen=64)
-        burst_episode_hits = deque(maxlen=128)
-        burst_episode_candidate_hits = deque(maxlen=256)
-        compact_silence_cluster_hits = deque(maxlen=64)
-        compact_silence_cluster_candidate_hits = deque(maxlen=128)
-        compact_silence_recent_silence_hits = deque(maxlen=256)
-        compact_silence_modulation_feature_hits = deque(maxlen=128)
-        subtle_sparse_hits = deque(maxlen=32)
-        subtle_sparse_candidate_hits = deque(maxlen=128)
-        modulation_burst_hits = deque(maxlen=64)
-        modulation_burst_candidate_hits = deque(maxlen=128)
-        recent_modulation_hits = deque(maxlen=64)
-        subtle_modulation_hits = deque(maxlen=96)
+        self._reset_window_state()
         
         print("Listening for streaming audio glitches...")
         print("Building baseline audio profile...")
         
         while self.running:
             try:
-                time.sleep(DETECTION_LOOP_INTERVAL_SEC)
+                time.sleep(self.analysis_step_seconds)
 
-                current_time = time_module.time()
-                if current_time - last_detection_time < detection_cooldown:
+                current_time = self._clock()
+                if current_time - self._last_window_detection_time < 0.5:
                     continue
 
                 with self.lock:
-                    if len(self.audio_buffer) < self.sample_rate:  # Need at least 1 second
+                    if len(self.audio_buffer) < min(self.sample_rate, self.audio_buffer.maxlen):
                         continue
 
-                    audio = np.array(list(self.audio_buffer), dtype=np.float32)
+                    audio = self.audio_buffer.snapshot()
 
                 time_since_callback = (
                     current_time - self.last_audio_callback_time
@@ -1598,14 +2512,14 @@ class BalancedChoppyDetector:
                 if not self._volume_report_started:
                     print(
                         f"[{self._timestamp()}] Detection running. "
-                        f"{self._format_volume(rms_level)} | min_analyze={THRESHOLDS['min_audio_level']} "
+                        f"{self._format_volume(rms_level)} | min_analyze={self.thresholds['min_audio_level']} "
                         f"| high_conf_total={self.total_detections}"
                     )
                     self._volume_report_started = True
                     self._last_volume_report_time = current_time
 
                 elif (current_time - self._last_volume_report_time) >= self.volume_report_interval_sec:
-                    status = "OK" if rms_level >= THRESHOLDS['min_audio_level'] else "quiet"
+                    status = "OK" if rms_level >= self.thresholds['min_audio_level'] else "quiet"
                     freshness = (
                         f"live={time_since_callback:.1f}s"
                         if time_since_callback is not None
@@ -1683,756 +2597,21 @@ class BalancedChoppyDetector:
 
                 if self.stream_restart_requested:
                     # Wait for stream recycle instead of scoring stale/frozen audio.
+                    self._reset_dropout_finder()
                     continue
                 if current_time < self.stream_warmup_until:
                     # Ignore startup/reopen transients for a short period.
+                    self._reset_dropout_finder()
                     continue
 
-                # Analyze audio
-                results = self.analyze_audio(audio)
+                self._process_dropout_rate(current_time)
 
-                # Assess confidence
-                self._analysis_window_ms = int(round((len(audio) / float(self.sample_rate or 1)) * 1000.0))
-                confidence, reasons = self.assess_glitch_confidence(results)
-                silence_result = results.get('silence_gaps', {}) if isinstance(results, dict) else {}
-                silence_choppy = bool(silence_result.get('choppy', False))
-                silence_ratio = float(silence_result.get('score', 0.0) or 0.0)
-                silence_gaps = silence_result.get('gaps', []) if isinstance(silence_result, dict) else []
-                silence_gap_count = len(silence_gaps)
-                silence_max_gap_ms = max(
-                    (float(gap.get('duration_ms', 0.0) or 0.0) for gap in silence_gaps),
-                    default=0.0,
-                )
-                mod_result = results.get('amplitude_modulation', {}) if isinstance(results, dict) else {}
-                mod_strength = float(mod_result.get('score', 0.0) or 0.0)
-                mod_depth = float(mod_result.get('depth', 0.0) or 0.0)
-                mod_peak_concentration = float(mod_result.get('peak_concentration', 0.0) or 0.0)
-                mod_hit_required_for_persistence = bool(
-                    THRESHOLDS.get('silence_persistence_require_modulation_hit', True)
-                )
-                envelope_hit = bool(results.get('envelope_discontinuity', {}).get('choppy', False))
-                modulation_hit = bool(results.get('amplitude_modulation', {}).get('choppy', False))
-                persistence_promoted = False
-                burst_episode_promoted = False
-                subtle_sparse_promoted = False
-                modulation_mid_silence_promoted = False
-                modulation_burst_promoted = False
-                subtle_modulation_promoted = False
-                severe_silence_ratio = max(float(THRESHOLDS['silence_ratio']) + 0.08, 0.68)
-                severe_gap_pattern = (
-                    silence_ratio >= severe_silence_ratio
-                    and silence_max_gap_ms >= 250.0
-                    and silence_gap_count >= 2
-                )
-                extreme_gap_pattern = silence_ratio >= 0.85 and silence_max_gap_ms >= 500.0
-                modulation_gap_pattern = (
-                    silence_max_gap_ms >= 500.0
-                    and float(results.get('amplitude_modulation', {}).get('score', 0.0) or 0.0) >= 4.8
-                    and float(results.get('amplitude_modulation', {}).get('depth', 0.0) or 0.0) >= 0.50
-                    and float(results.get('amplitude_modulation', {}).get('peak_concentration', 0.0) or 0.0) >= 0.16
-                )
-                if modulation_hit:
-                    recent_modulation_hits.append(current_time)
-                recent_mod_window_seconds = max(
-                    0.1, float(THRESHOLDS.get('subtle_sparse_recent_mod_window_seconds', 1.5))
-                )
-                while recent_modulation_hits and (
-                    current_time - recent_modulation_hits[0]
-                ) > recent_mod_window_seconds:
-                    recent_modulation_hits.popleft()
-                persistence_block_long_window = (
-                    int(getattr(self, "_analysis_window_ms", production_window_ms()) or production_window_ms()) >= 1600
-                    and not modulation_hit
-                    and (
-                        silence_ratio >= 0.88 and silence_gap_count >= 2
-                        or confidence >= 0.70
-                    )
-                )
-                mod_corroborated_for_persistence = (
-                    (modulation_hit or not mod_hit_required_for_persistence)
-                    and
-                    mod_strength >= 4.8
-                    and mod_depth >= 0.50
-                    and mod_peak_concentration >= 0.12
-                )
-                persistence_candidate = (
-                    silence_choppy
-                    and not envelope_hit
-                    and 0.55 <= confidence < 0.75
-                    and not persistence_block_long_window
-                    and mod_corroborated_for_persistence
-                    and (severe_gap_pattern or extreme_gap_pattern or modulation_gap_pattern)
-                )
-                while silence_persistence_hits and (current_time - silence_persistence_hits[0]) > 2.5:
-                    silence_persistence_hits.popleft()
-                if persistence_candidate:
-                    if not silence_persistence_hits or (current_time - silence_persistence_hits[-1]) >= 0.45:
-                        silence_persistence_hits.append(current_time)
-                if len(silence_persistence_hits) >= 3:
-                    if modulation_hit:
-                        confidence = max(confidence, 0.80)
-                        reasons = f"{reasons}; Persistent severe silence-gap pattern corroborated by modulation"
-                    else:
-                        confidence = max(confidence, 0.78)
-                        reasons = f"{reasons}; Persistent severe silence-gap pattern"
-                    persistence_promoted = True
-
-                # Cluster lift: repeated near-threshold burst windows (common in real glitch bursts).
-                burst_candidate = (
-                    silence_choppy
-                    and not envelope_hit
-                    and 0.64 <= confidence < 0.75
-                    and 0.52 <= silence_ratio <= 0.85
-                    and silence_gap_count <= 2
-                    and mod_strength >= 4.3
-                    and mod_depth >= 0.45
-                )
-                burst_require_mod_hit = bool(THRESHOLDS.get('burst_promotion_require_modulation_hit', True))
-                burst_is_corroborated = modulation_hit or not burst_require_mod_hit
-                while burst_cluster_hits and (current_time - burst_cluster_hits[0]) > 2.2:
-                    burst_cluster_hits.popleft()
-                if burst_candidate and burst_is_corroborated:
-                    if not burst_cluster_hits or (current_time - burst_cluster_hits[-1]) >= 0.12:
-                        burst_cluster_hits.append(current_time)
-                if len(burst_cluster_hits) >= 3:
-                    if burst_is_corroborated:
-                        confidence = max(confidence, 0.77)
-                        reasons = f"{reasons}; Repeated near-threshold burst cluster"
-                    else:
-                        confidence = min(
-                            max(confidence, 0.74),
-                            float(THRESHOLDS.get('burst_promotion_uncorroborated_cap', 0.74)),
-                        )
-                        reasons = f"{reasons}; Uncorroborated burst cluster capped"
-
-                # 2000ms micro-lift for sparse-gap burst clusters.
-                # Target: recover long-window bursty glitches (Sample 7 style) without
-                # reintroducing long-window speech false positives.
-                long_window_sparse_candidate = (
-                    int(getattr(self, "_analysis_window_ms", production_window_ms()) or production_window_ms()) >= 1600
-                    and silence_choppy
-                    and not envelope_hit
-                    and 0.66 <= confidence < 0.75
-                    and 0.52 <= silence_ratio <= 0.85
-                    and silence_max_gap_ms >= 600.0
-                    and mod_strength >= 4.0
-                    and mod_depth >= 0.45
-                    and mod_peak_concentration >= 0.05
-                )
-                long_window_sparse_require_mod_hit = bool(
-                    THRESHOLDS.get('long_window_sparse_promotion_require_modulation_hit', True)
-                )
-                long_window_sparse_corroborated = modulation_hit or not long_window_sparse_require_mod_hit
-                while long_window_sparse_burst_hits and (current_time - long_window_sparse_burst_hits[0]) > 2.8:
-                    long_window_sparse_burst_hits.popleft()
-                if long_window_sparse_candidate and long_window_sparse_corroborated:
-                    if (
-                        not long_window_sparse_burst_hits
-                        or (current_time - long_window_sparse_burst_hits[-1]) >= 0.15
-                    ):
-                        long_window_sparse_burst_hits.append(current_time)
-                if len(long_window_sparse_burst_hits) >= 2:
-                    if long_window_sparse_corroborated:
-                        confidence = max(confidence, 0.76)
-                        reasons = f"{reasons}; Long-window sparse-gap burst cluster"
-                    else:
-                        confidence = min(
-                            max(confidence, 0.74),
-                            float(THRESHOLDS.get('long_window_sparse_uncorroborated_cap', 0.74)),
-                        )
-                        reasons = f"{reasons}; Uncorroborated long-window sparse cluster capped"
-
-                current_window_ms = int(
-                    getattr(self, "_analysis_window_ms", production_window_ms()) or production_window_ms()
-                )
-                compact_silence_cluster_min_conf = float(
-                    THRESHOLDS.get('compact_silence_cluster_min_conf', 0.68)
-                )
-                compact_silence_cluster_max_conf = float(
-                    THRESHOLDS.get('compact_silence_cluster_max_conf', 0.75)
-                )
-                compact_silence_cluster_min_silence_ratio = float(
-                    THRESHOLDS.get('compact_silence_cluster_min_silence_ratio', 0.70)
-                )
-                compact_silence_cluster_max_silence_ratio = float(
-                    THRESHOLDS.get('compact_silence_cluster_max_silence_ratio', 0.82)
-                )
-                compact_silence_cluster_min_gap_ms = float(
-                    THRESHOLDS.get('compact_silence_cluster_min_gap_ms', 500.0)
-                )
-                compact_silence_cluster_max_gap_count = max(
-                    0, int(THRESHOLDS.get('compact_silence_cluster_max_gap_count', 1))
-                )
-                compact_silence_cluster_min_mod_strength = float(
-                    THRESHOLDS.get('compact_silence_cluster_min_mod_strength', 3.8)
-                )
-                compact_silence_cluster_min_mod_depth = float(
-                    THRESHOLDS.get('compact_silence_cluster_min_mod_depth', 0.90)
-                )
-                compact_silence_cluster_min_mod_concentration = float(
-                    THRESHOLDS.get('compact_silence_cluster_min_mod_concentration', 0.10)
-                )
-                compact_silence_cluster_mod_halo_seconds = max(
-                    0.1, float(THRESHOLDS.get('compact_silence_cluster_mod_halo_seconds', 1.0))
-                )
-                compact_silence_cluster_recent_mod_window_seconds = max(
-                    compact_silence_cluster_mod_halo_seconds,
-                    float(THRESHOLDS.get('compact_silence_cluster_recent_mod_window_seconds', 12.0))
-                )
-                compact_silence_cluster_recent_mod_min_hits = max(
-                    1, int(THRESHOLDS.get('compact_silence_cluster_recent_mod_min_hits', 2))
-                )
-                compact_silence_cluster_recent_mod_max_hits = max(
-                    compact_silence_cluster_recent_mod_min_hits,
-                    int(THRESHOLDS.get('compact_silence_cluster_recent_mod_max_hits', 12))
-                )
-                compact_silence_cluster_recent_silence_window_seconds = max(
-                    0.5, float(THRESHOLDS.get('compact_silence_cluster_recent_silence_window_seconds', 20.0))
-                )
-                compact_silence_cluster_recent_silence_max_hits = max(
-                    1, int(THRESHOLDS.get('compact_silence_cluster_recent_silence_max_hits', 20))
-                )
-                compact_silence_cluster_hits_required = max(
-                    2, int(THRESHOLDS.get('compact_silence_cluster_hits_required', 2))
-                )
-                compact_silence_cluster_max_span_seconds = max(
-                    0.1, float(THRESHOLDS.get('compact_silence_cluster_max_span_seconds', 2.0))
-                )
-                compact_silence_cluster_guard_window_seconds = max(
-                    5.0, float(THRESHOLDS.get('compact_silence_cluster_guard_window_seconds', 20.0))
-                )
-                compact_silence_cluster_guard_max_candidates = max(
-                    2, int(THRESHOLDS.get('compact_silence_cluster_guard_max_candidates', 24))
-                )
-                compact_silence_cluster_promotion_conf = float(
-                    THRESHOLDS.get('compact_silence_cluster_promotion_conf', 0.76)
-                )
-                compact_modulation_window_hit = (
-                    mod_strength >= compact_silence_cluster_min_mod_strength
-                    and mod_depth >= compact_silence_cluster_min_mod_depth
-                    and mod_peak_concentration >= compact_silence_cluster_min_mod_concentration
-                )
-                if compact_modulation_window_hit:
-                    compact_silence_modulation_feature_hits.append(current_time)
-                while compact_silence_modulation_feature_hits and (
-                    current_time - compact_silence_modulation_feature_hits[0]
-                ) > compact_silence_cluster_guard_window_seconds:
-                    compact_silence_modulation_feature_hits.popleft()
-                compact_recent_modulation_count = sum(
-                    1
-                    for mod_time in compact_silence_modulation_feature_hits
-                    if (current_time - mod_time) <= compact_silence_cluster_recent_mod_window_seconds
-                )
-                compact_modulation_corroborated = any(
-                    abs(current_time - mod_time) <= compact_silence_cluster_mod_halo_seconds
-                    for mod_time in compact_silence_modulation_feature_hits
-                )
-                compact_silence_cluster_base_candidate = (
-                    current_window_ms < 1600
-                    and silence_choppy
-                    and not envelope_hit
-                    and compact_silence_cluster_min_conf <= confidence < compact_silence_cluster_max_conf
-                    and compact_silence_cluster_min_silence_ratio <= silence_ratio <= compact_silence_cluster_max_silence_ratio
-                    and silence_max_gap_ms >= compact_silence_cluster_min_gap_ms
-                    and silence_gap_count <= compact_silence_cluster_max_gap_count
-                )
-                while compact_silence_recent_silence_hits and (
-                    current_time - compact_silence_recent_silence_hits[0]
-                ) > compact_silence_cluster_recent_silence_window_seconds:
-                    compact_silence_recent_silence_hits.popleft()
-                if compact_silence_cluster_base_candidate:
-                    if (
-                        not compact_silence_recent_silence_hits
-                        or (current_time - compact_silence_recent_silence_hits[-1]) >= 0.15
-                    ):
-                        compact_silence_recent_silence_hits.append(current_time)
-                compact_recent_silence_count = len(compact_silence_recent_silence_hits)
-                compact_recent_modulation_ok = (
-                    compact_silence_cluster_recent_mod_min_hits
-                    <= compact_recent_modulation_count
-                    <= compact_silence_cluster_recent_mod_max_hits
-                )
-                compact_recent_silence_ok = (
-                    compact_recent_silence_count <= compact_silence_cluster_recent_silence_max_hits
-                )
-                compact_silence_cluster_candidate = (
-                    compact_silence_cluster_base_candidate
-                    and compact_recent_silence_ok
-                    and (compact_modulation_corroborated or compact_recent_modulation_ok)
-                )
-                while compact_silence_cluster_hits and (
-                    current_time - compact_silence_cluster_hits[0]
-                ) > compact_silence_cluster_guard_window_seconds:
-                    compact_silence_cluster_hits.popleft()
-                while compact_silence_cluster_candidate_hits and (
-                    current_time - compact_silence_cluster_candidate_hits[0]
-                ) > compact_silence_cluster_guard_window_seconds:
-                    compact_silence_cluster_candidate_hits.popleft()
-                if compact_silence_cluster_candidate:
-                    if (
-                        not compact_silence_cluster_candidate_hits
-                        or (current_time - compact_silence_cluster_candidate_hits[-1]) >= 0.15
-                    ):
-                        compact_silence_cluster_candidate_hits.append(current_time)
-                    if (
-                        not compact_silence_cluster_hits
-                        or (current_time - compact_silence_cluster_hits[-1]) >= 0.15
-                    ):
-                        compact_silence_cluster_hits.append(current_time)
-                if len(compact_silence_cluster_candidate_hits) > compact_silence_cluster_guard_max_candidates:
-                    compact_silence_cluster_hits.clear()
-                compact_silence_cluster_hit_count = len(compact_silence_cluster_hits)
-                compact_silence_cluster_span_seconds = (
-                    (compact_silence_cluster_hits[-1] - compact_silence_cluster_hits[0])
-                    if compact_silence_cluster_hit_count >= 2
-                    else 0.0
-                )
-                compact_silence_cluster_promoted = False
-                if (
-                    compact_silence_cluster_candidate
-                    and compact_recent_modulation_ok
-                    and compact_recent_silence_ok
-                    and len(compact_silence_cluster_candidate_hits) <= compact_silence_cluster_guard_max_candidates
-                    and compact_silence_cluster_hit_count >= compact_silence_cluster_hits_required
-                    and compact_silence_cluster_span_seconds <= compact_silence_cluster_max_span_seconds
-                ):
-                    confidence = max(confidence, compact_silence_cluster_promotion_conf)
-                    reasons = f"{reasons}; Compact repeated silence-gap burst"
-                    compact_silence_cluster_promoted = True
-
-                modulation_mid_silence_min_strength = float(
-                    THRESHOLDS.get('modulation_mid_silence_min_strength', 6.0)
-                )
-                modulation_mid_silence_min_depth = float(
-                    THRESHOLDS.get('modulation_mid_silence_min_depth', 0.44)
-                )
-                modulation_mid_silence_min_concentration = float(
-                    THRESHOLDS.get('modulation_mid_silence_min_concentration', 0.20)
-                )
-                modulation_mid_silence_min_silence_ratio = float(
-                    THRESHOLDS.get('modulation_mid_silence_min_silence_ratio', 0.22)
-                )
-                modulation_mid_silence_max_silence_ratio = float(
-                    THRESHOLDS.get('modulation_mid_silence_max_silence_ratio', 0.55)
-                )
-                modulation_mid_silence_max_gap_count = max(
-                    0, int(THRESHOLDS.get('modulation_mid_silence_max_gap_count', 0))
-                )
-                modulation_mid_silence_promotion_conf = float(
-                    THRESHOLDS.get('modulation_mid_silence_promotion_conf', 0.76)
-                )
-                modulation_mid_silence_candidate = (
-                    current_window_ms < 1600
-                    and not silence_choppy
-                    and not envelope_hit
-                    and modulation_hit
-                    and modulation_mid_silence_min_silence_ratio <= silence_ratio <= modulation_mid_silence_max_silence_ratio
-                    and silence_gap_count <= modulation_mid_silence_max_gap_count
-                    and mod_strength >= modulation_mid_silence_min_strength
-                    and mod_depth >= modulation_mid_silence_min_depth
-                    and mod_peak_concentration >= modulation_mid_silence_min_concentration
-                )
-                if modulation_mid_silence_candidate:
-                    confidence = max(confidence, modulation_mid_silence_promotion_conf)
-                    reasons = f"{reasons}; Mid-silence modulation burst"
-                    modulation_mid_silence_promoted = True
-
-                modulation_burst_min_strength = float(
-                    THRESHOLDS.get('modulation_burst_min_strength', 8.5)
-                )
-                modulation_burst_min_depth = float(
-                    THRESHOLDS.get('modulation_burst_min_depth', 0.44)
-                )
-                modulation_burst_min_concentration = float(
-                    THRESHOLDS.get('modulation_burst_min_concentration', 0.20)
-                )
-                modulation_burst_max_silence_ratio = float(
-                    THRESHOLDS.get('modulation_burst_max_silence_ratio', 0.35)
-                )
-                modulation_burst_max_gap_count = max(
-                    0, int(THRESHOLDS.get('modulation_burst_max_gap_count', 1))
-                )
-                modulation_burst_window_seconds = max(
-                    0.2, float(THRESHOLDS.get('modulation_burst_window_seconds', 2.8))
-                )
-                modulation_burst_hits_required = max(
-                    2, int(THRESHOLDS.get('modulation_burst_hits_required', 3))
-                )
-                modulation_burst_spacing_seconds = max(
-                    0.05, float(THRESHOLDS.get('modulation_burst_spacing_seconds', 0.18))
-                )
-                modulation_burst_guard_window_seconds = max(
-                    modulation_burst_window_seconds,
-                    float(THRESHOLDS.get('modulation_burst_guard_window_seconds', 20.0))
-                )
-                modulation_burst_guard_max_candidates = max(
-                    modulation_burst_hits_required,
-                    int(THRESHOLDS.get('modulation_burst_guard_max_candidates', 10))
-                )
-                modulation_burst_promotion_conf = float(
-                    THRESHOLDS.get('modulation_burst_promotion_conf', 0.76)
-                )
-                modulation_burst_candidate = (
-                    current_window_ms < 1600
-                    and not silence_choppy
-                    and not envelope_hit
-                    and modulation_hit
-                    and silence_ratio <= modulation_burst_max_silence_ratio
-                    and silence_gap_count <= modulation_burst_max_gap_count
-                    and mod_strength >= modulation_burst_min_strength
-                    and mod_depth >= modulation_burst_min_depth
-                    and mod_peak_concentration >= modulation_burst_min_concentration
-                )
-                while modulation_burst_hits and (
-                    current_time - modulation_burst_hits[0]
-                ) > modulation_burst_window_seconds:
-                    modulation_burst_hits.popleft()
-                while modulation_burst_candidate_hits and (
-                    current_time - modulation_burst_candidate_hits[0]
-                ) > modulation_burst_guard_window_seconds:
-                    modulation_burst_candidate_hits.popleft()
-                if modulation_burst_candidate:
-                    if (
-                        not modulation_burst_candidate_hits
-                        or (current_time - modulation_burst_candidate_hits[-1]) >= modulation_burst_spacing_seconds
-                    ):
-                        modulation_burst_candidate_hits.append(current_time)
-                    if (
-                        not modulation_burst_hits
-                        or (current_time - modulation_burst_hits[-1]) >= modulation_burst_spacing_seconds
-                    ):
-                        modulation_burst_hits.append(current_time)
-                if len(modulation_burst_candidate_hits) > modulation_burst_guard_max_candidates:
-                    modulation_burst_hits.clear()
-                if (
-                    modulation_burst_candidate
-                    and len(modulation_burst_candidate_hits) <= modulation_burst_guard_max_candidates
-                    and len(modulation_burst_hits) >= modulation_burst_hits_required
-                ):
-                    confidence = max(confidence, modulation_burst_promotion_conf)
-                    reasons = f"{reasons}; Repeated strong modulation burst"
-                    modulation_burst_promoted = True
-
-                subtle_sparse_min_conf = float(THRESHOLDS.get('subtle_sparse_min_conf', 0.68))
-                subtle_sparse_max_conf = float(THRESHOLDS.get('subtle_sparse_max_conf', 0.75))
-                subtle_sparse_min_silence_ratio = float(THRESHOLDS.get('subtle_sparse_min_silence_ratio', 0.65))
-                subtle_sparse_max_silence_ratio = float(THRESHOLDS.get('subtle_sparse_max_silence_ratio', 0.82))
-                subtle_sparse_min_gap_ms = float(THRESHOLDS.get('subtle_sparse_min_gap_ms', 500.0))
-                subtle_sparse_hits_required = max(1, int(THRESHOLDS.get('subtle_sparse_hits_required', 2)))
-                subtle_sparse_max_span_seconds = max(
-                    0.05, float(THRESHOLDS.get('subtle_sparse_max_span_seconds', 0.8))
-                )
-                subtle_sparse_guard_window_seconds = max(
-                    5.0, float(THRESHOLDS.get('subtle_sparse_guard_window_seconds', 45.0))
-                )
-                subtle_sparse_guard_max_candidates = max(
-                    1, int(THRESHOLDS.get('subtle_sparse_guard_max_candidates', 4))
-                )
-                subtle_sparse_promotion_conf = float(
-                    THRESHOLDS.get('subtle_sparse_promotion_conf', 0.76)
-                )
-                subtle_sparse_candidate = (
-                    current_window_ms < 1600
-                    and silence_choppy
-                    and not envelope_hit
-                    and subtle_sparse_min_conf <= confidence < subtle_sparse_max_conf
-                    and subtle_sparse_min_silence_ratio <= silence_ratio <= subtle_sparse_max_silence_ratio
-                    and silence_max_gap_ms >= subtle_sparse_min_gap_ms
-                    and bool(recent_modulation_hits)
-                )
-                while subtle_sparse_hits and (
-                    current_time - subtle_sparse_hits[0]
-                ) > subtle_sparse_guard_window_seconds:
-                    subtle_sparse_hits.popleft()
-                while subtle_sparse_candidate_hits and (
-                    current_time - subtle_sparse_candidate_hits[0]
-                ) > subtle_sparse_guard_window_seconds:
-                    subtle_sparse_candidate_hits.popleft()
-                if subtle_sparse_candidate:
-                    if (
-                        not subtle_sparse_candidate_hits
-                        or (current_time - subtle_sparse_candidate_hits[-1]) >= 0.18
-                    ):
-                        subtle_sparse_candidate_hits.append(current_time)
-                    if not subtle_sparse_hits or (current_time - subtle_sparse_hits[-1]) >= 0.18:
-                        subtle_sparse_hits.append(current_time)
-                if len(subtle_sparse_candidate_hits) > subtle_sparse_guard_max_candidates:
-                    subtle_sparse_hits.clear()
-                subtle_sparse_hit_count = len(subtle_sparse_hits)
-                subtle_sparse_span_seconds = (
-                    (subtle_sparse_hits[-1] - subtle_sparse_hits[0]) if subtle_sparse_hit_count >= 2 else 0.0
-                )
-                if (
-                    subtle_sparse_candidate
-                    and len(subtle_sparse_candidate_hits) <= subtle_sparse_guard_max_candidates
-                    and subtle_sparse_hit_count >= subtle_sparse_hits_required
-                    and subtle_sparse_span_seconds <= subtle_sparse_max_span_seconds
-                ):
-                    confidence = max(confidence, subtle_sparse_promotion_conf)
-                    reasons = f"{reasons}; Subtle sparse low-ambient pattern"
-                    subtle_sparse_promoted = True
-
-                if bool(ALERT_CONFIG.get('enable_burst_episode_promotion', False)):
-                    episode_min_conf = float(THRESHOLDS.get('burst_episode_min_conf', 0.68))
-                    episode_max_conf = float(THRESHOLDS.get('burst_episode_max_conf', 0.75))
-                    episode_min_gap_ms = float(THRESHOLDS.get('burst_episode_min_gap_ms', 500.0))
-                    episode_window_seconds = max(1.0, float(THRESHOLDS.get('burst_episode_window_seconds', 8.0)))
-                    episode_hits_required = max(2, int(THRESHOLDS.get('burst_episode_hits_required', 5)))
-                    episode_max_density = max(
-                        0.05, float(THRESHOLDS.get('burst_episode_max_density_per_second', 0.55))
-                    )
-                    episode_promotion_conf = float(THRESHOLDS.get('burst_episode_promotion_conf', 0.76))
-                    episode_max_span_seconds = max(
-                        0.1, float(THRESHOLDS.get('burst_episode_max_span_seconds', 3.0))
-                    )
-                    episode_guard_window_seconds = max(
-                        5.0, float(THRESHOLDS.get('burst_episode_guard_window_seconds', 20.0))
-                    )
-                    episode_guard_max_candidates = max(
-                        4, int(THRESHOLDS.get('burst_episode_guard_max_candidates', 10))
-                    )
-                    episode_candidate = (
-                        current_window_ms >= 1600
-                        and
-                        silence_choppy
-                        and not envelope_hit
-                        and episode_min_conf <= confidence < episode_max_conf
-                        and silence_max_gap_ms >= episode_min_gap_ms
-                    )
-                    while burst_episode_hits and (current_time - burst_episode_hits[0]) > episode_window_seconds:
-                        burst_episode_hits.popleft()
-                    while burst_episode_candidate_hits and (
-                        current_time - burst_episode_candidate_hits[0]
-                    ) > episode_guard_window_seconds:
-                        burst_episode_candidate_hits.popleft()
-                    if episode_candidate:
-                        if (
-                            not burst_episode_candidate_hits
-                            or (current_time - burst_episode_candidate_hits[-1]) >= 0.18
-                        ):
-                            burst_episode_candidate_hits.append(current_time)
-                        if not burst_episode_hits or (current_time - burst_episode_hits[-1]) >= 0.18:
-                            burst_episode_hits.append(current_time)
-                    if len(burst_episode_candidate_hits) > episode_guard_max_candidates:
-                        burst_episode_hits.clear()
-                    hit_count = len(burst_episode_hits)
-                    burst_span_seconds = (
-                        (burst_episode_hits[-1] - burst_episode_hits[0]) if hit_count >= 2 else 0.0
-                    )
-                    density_per_second = hit_count / max(episode_window_seconds, 0.001)
-                    if (
-                        episode_candidate
-                        and len(burst_episode_candidate_hits) <= episode_guard_max_candidates
-                        and hit_count >= episode_hits_required
-                        and burst_span_seconds <= episode_max_span_seconds
-                        and density_per_second <= episode_max_density
-                    ):
-                        confidence = max(confidence, episode_promotion_conf)
-                        reasons = f"{reasons}; Sparse burst-episode pattern"
-                        burst_episode_promoted = True
-
-                if bool(ALERT_CONFIG.get('enable_subtle_modulation_promotion', False)):
-                    # Subtle low-ambient path:
-                    # Recover gradual/ambient glitch texture where hard gap detectors stay below threshold.
-                    current_window_ms = int(
-                        getattr(self, "_analysis_window_ms", production_window_ms()) or production_window_ms()
-                    )
-                    if current_window_ms >= 1600:
-                        subtle_strength_min = 5.2
-                        subtle_depth_min = 0.50
-                        subtle_concentration_min = 0.10
-                        subtle_hits_required = 2
-                        subtle_window_seconds = 3.2
-                        subtle_spacing_seconds = 0.18
-                    else:
-                        subtle_strength_min = 5.8
-                        subtle_depth_min = 0.50
-                        subtle_concentration_min = 0.16
-                        subtle_hits_required = 3
-                        subtle_window_seconds = 3.0
-                        subtle_spacing_seconds = 0.12
-
-                    subtle_candidate = (
-                        not silence_choppy
-                        and not envelope_hit
-                        and 0.08 <= silence_ratio <= 0.55
-                        and mod_strength >= subtle_strength_min
-                        and mod_depth >= subtle_depth_min
-                        and mod_peak_concentration >= subtle_concentration_min
-                    )
-                    while subtle_modulation_hits and (current_time - subtle_modulation_hits[0]) > subtle_window_seconds:
-                        subtle_modulation_hits.popleft()
-                    if subtle_candidate:
-                        if (
-                            not subtle_modulation_hits
-                            or (current_time - subtle_modulation_hits[-1]) >= subtle_spacing_seconds
-                        ):
-                            subtle_modulation_hits.append(current_time)
-                    if len(subtle_modulation_hits) >= subtle_hits_required:
-                        confidence = max(confidence, 0.76)
-                        if reasons:
-                            reasons = f"{reasons}; Subtle low-ambient modulation cluster"
-                        else:
-                            reasons = "Subtle low-ambient modulation cluster"
-                        subtle_modulation_promoted = True
-
-                self.recent_analysis_windows += 1
-                if results and 0 < confidence < 0.75:
-                    self.recent_low_conf_hits += 1
-
-                if not results or confidence < 0.75:
-                    if (
-                        results and
-                        confidence > 0 and
-                        ALERT_CONFIG['log_possible_glitches'] and
-                        confidence >= ALERT_CONFIG['possible_log_min_confidence']
-                    ):
-                        reason_key = reasons
-                        should_log = (
-                            reason_key != self.last_possible_glitch_log_reason or
-                            (current_time - self.last_possible_glitch_log_time) >= ALERT_CONFIG['possible_log_interval_seconds']
-                        )
-                        if should_log:
-                            print(f"[{self._timestamp()}] Possible glitch (confidence: {confidence:.1%}) - {reasons}")
-                            self.last_possible_glitch_log_time = current_time
-                            self.last_possible_glitch_log_reason = reason_key
-                    continue
-
-                # De-duplicate repeated windows from the same glitch burst.
-                active_methods = tuple(sorted(method for method, result in results.items() if result.get('choppy')))
-                if persistence_promoted:
-                    active_methods = tuple(sorted(set(active_methods) | {"silence_gaps_persistent"}))
-                if subtle_sparse_promoted:
-                    active_methods = tuple(sorted(set(active_methods) | {"subtle_sparse_cluster"}))
-                if compact_silence_cluster_promoted:
-                    active_methods = tuple(sorted(set(active_methods) | {"compact_silence_cluster"}))
-                if modulation_mid_silence_promoted:
-                    active_methods = tuple(sorted(set(active_methods) | {"modulation_mid_silence_cluster"}))
-                if modulation_burst_promoted:
-                    active_methods = tuple(sorted(set(active_methods) | {"modulation_burst_cluster"}))
-                if burst_episode_promoted:
-                    active_methods = tuple(sorted(set(active_methods) | {"burst_episode_cluster"}))
-                if subtle_modulation_promoted:
-                    active_methods = tuple(sorted(set(active_methods) | {"subtle_modulation_cluster"}))
-                current_signature = "|".join(active_methods)
-                time_since_event = current_time - self.last_detection_event_time
-                if (
-                    time_since_event < ALERT_CONFIG['event_dedup_seconds'] and
-                    current_signature == self.last_detection_signature
-                ):
-                    if current_time - self.last_dedup_log_time >= 5:
-                        remaining = ALERT_CONFIG['event_dedup_seconds'] - time_since_event
-                        print(f"    Duplicate glitch window suppressed ({remaining:.1f}s dedup remaining)")
-                        self.last_dedup_log_time = current_time
-                    last_detection_time = current_time
-                    continue
-                self.last_detection_event_time = current_time
-                self.last_detection_signature = current_signature
-
-                # Check for episode reset before recording the new detection
-                self.check_episode_reset(current_time)
-
-                primary_hit = any(
-                    results.get(name, {}).get('choppy', False)
-                    for name in ('silence_gaps', 'envelope_discontinuity')
-                )
-                self.record_detection(confidence * 100, reasons, primary_hit)
-
-                timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                print(f"\n[{timestamp}] STREAMING GLITCH DETECTED!")
-                print(f"  Confidence: {confidence:.1%}")
-                print(f"  Reasons: {reasons}")
-                device_name = (
-                    self.device_info.get('name')
-                    if isinstance(self.device_info, dict)
-                    else str(self.audio_device)
-                )
-                active_methods = [
-                    method for method, result in results.items() if result.get('choppy')
-                ]
-                if persistence_promoted:
-                    active_methods = sorted(set(active_methods) | {"silence_gaps_persistent"})
-                if subtle_sparse_promoted:
-                    active_methods = sorted(set(active_methods) | {"subtle_sparse_cluster"})
-                if compact_silence_cluster_promoted:
-                    active_methods = sorted(set(active_methods) | {"compact_silence_cluster"})
-                if burst_episode_promoted:
-                    active_methods = sorted(set(active_methods) | {"burst_episode_cluster"})
-                if subtle_modulation_promoted:
-                    active_methods = sorted(set(active_methods) | {"subtle_modulation_cluster"})
-                should_alert, detection_count, time_span, cooldown_remaining, alert_path, burst_count = self.should_send_alert()
-                self.emit_event(
-                    "glitch.detected",
-                    confidence=round(confidence * 100, 1),
-                    reasons=reasons,
-                    methods=active_methods,
-                    device=device_name,
-                    detection_count=detection_count,
-                    severity=severity_for_detection_count(int(detection_count)).strip("[]").lower(),
-                )
-                self.log_file_event(
-                    "warn",
-                    "glitch.detected",
-                    confidence=round(confidence * 100, 1),
-                    reasons=reasons,
-                    methods=",".join(active_methods),
-                    device=device_name,
-                )
-
-                for method, result in results.items():
-                    if result['choppy']:
-                        print(f"    {method}: {result.get('description', result['score'])}")
-
-                if should_alert:
-                    if alert_path == "standard_window":
-                        print(
-                            f"    Alert path: standard window "
-                            f"({detection_count}/{ALERT_CONFIG['detections_for_alert']} in "
-                            f"{ALERT_CONFIG['detection_window_seconds']}s)"
-                        )
-                    elif alert_path == "fast_burst":
-                        print(
-                            f"    Alert path: fast burst "
-                            f"({burst_count}/{ALERT_CONFIG['fast_alert_burst_detections']} in "
-                            f"{ALERT_CONFIG['fast_alert_window_seconds']}s, "
-                            f">= {ALERT_CONFIG['fast_alert_min_confidence']}%)"
-                        )
-                    is_first_alert = not self.current_episode_started
-                    if self.queue_twitch_alert(detection_count, time_span, is_first_alert):
-                        self.last_alert_time = current_time
-                        self.current_episode_started = True
-                        print("    Twitch alert queued")
-                        self.emit_event(
-                            "alert.queued",
-                            detection_count=detection_count,
-                            time_span_minutes=time_span,
-                            is_first_alert=is_first_alert,
-                        )
-                        self.log_file_event(
-                            "info",
-                            "alert.queued",
-                            detection_count=detection_count,
-                            time_span_minutes=f"{time_span:.1f}",
-                            is_first_alert=is_first_alert,
-                        )
-                else:
-                    if cooldown_remaining > 0:
-                        cooldown_minutes = cooldown_remaining / 60.0
-                        print(f"    Alert cooldown active (~{cooldown_minutes:.1f} min remaining)")
-                    else:
-                        print(
-                            f"    Recent detections: {detection_count}/{ALERT_CONFIG['detections_for_alert']} "
-                            f"(need {ALERT_CONFIG['detections_for_alert']} for alert)"
-                        )
-                        print(
-                            f"    Fast-burst detections: {burst_count}/{ALERT_CONFIG['fast_alert_burst_detections']} "
-                            f"(window {ALERT_CONFIG['fast_alert_window_seconds']}s)"
-                        )
-
-                last_detection_time = current_time
+                decision = self.process_audio_window(audio, current_time)
+                if decision["accepted"]:
+                    self._publish_detection(decision, current_time)
             except Exception as e:
                 self.detection_loop_errors += 1
-                self.last_detection_error_time = time_module.time()
+                self.last_detection_error_time = self._clock()
                 self.last_detection_traceback = traceback.format_exc()
                 print(f"[{self._timestamp()}] [ERROR] Detection loop failure #{self.detection_loop_errors}: {e}")
                 print(self.last_detection_traceback.rstrip())
@@ -2466,23 +2645,23 @@ class BalancedChoppyDetector:
         print()
         
         print("Active detection methods:")
-        for method, active in APPROACHES.items():
+        for method, active in self.approaches.items():
             print(f"  [{'ON' if active else 'OFF'}] {method}")
         print()
         
         print("Alert Configuration:")
-        print(f"  Detections needed for alert: {ALERT_CONFIG['detections_for_alert']}")
-        print(f"  Detection window: {ALERT_CONFIG['detection_window_seconds']}s")
+        print(f"  Detections needed for alert: {self.alert_config['detections_for_alert']}")
+        print(f"  Detection window: {self.alert_config['detection_window_seconds']}s")
         print(
-            f"  Fast-burst alert: {ALERT_CONFIG['fast_alert_burst_detections']} detections in "
-            f"{ALERT_CONFIG['fast_alert_window_seconds']}s at >= {ALERT_CONFIG['fast_alert_min_confidence']}%"
+            f"  Fast-burst alert: {self.alert_config['fast_alert_burst_detections']} detections in "
+            f"{self.alert_config['fast_alert_window_seconds']}s at >= {self.alert_config['fast_alert_min_confidence']}%"
         )
-        print(f"  Alert cooldown: ~{ALERT_CONFIG['alert_cooldown_ms'] / 60000.0:.1f} min")
-        print(f"  Confidence threshold: {ALERT_CONFIG['confidence_threshold']}%")
-        print(f"  De-dup window: {ALERT_CONFIG['event_dedup_seconds']}s")
-        print(f"  Episode reset after: {ALERT_CONFIG['clean_audio_reset_seconds']}s clean audio")
+        print(f"  Alert cooldown: ~{self.alert_config['alert_cooldown_ms'] / 60000.0:.1f} min")
+        print(f"  Confidence threshold: {self.alert_config['confidence_threshold']}%")
+        print(f"  De-dup window: {self.alert_config['event_dedup_seconds']}s")
+        print(f"  Episode reset after: {self.alert_config['clean_audio_reset_seconds']}s clean audio")
         print(f"  Stream-start warm-up ignore: {self.stream_warmup_ignore_seconds:.1f}s")
-        print(f"  Log low-confidence possible glitches: {ALERT_CONFIG['log_possible_glitches']}")
+        print(f"  Log low-confidence possible glitches: {self.alert_config['log_possible_glitches']}")
         print()
 
         self.configure_audio_stream()
@@ -2499,7 +2678,7 @@ class BalancedChoppyDetector:
             print()
         
         self.running = True
-        self.last_audio_callback_time = time_module.time()
+        self.last_audio_callback_time = self._clock()
 
         self._start_detection_thread()
         self._start_alert_sender()
@@ -2515,7 +2694,7 @@ class BalancedChoppyDetector:
                         callback=self.audio_callback
                     ):
                         print(f"[{self._timestamp()}] Audio input stream opened")
-                        self.stream_warmup_until = time_module.time() + self.stream_warmup_ignore_seconds
+                        self.stream_warmup_until = self._clock() + self.stream_warmup_ignore_seconds
                         print(
                             f"[{self._timestamp()}] Ignoring detections for "
                             f"{self.stream_warmup_ignore_seconds:.1f}s after stream open."
@@ -2543,7 +2722,7 @@ class BalancedChoppyDetector:
                                     device=self.audio_device,
                                 )
                                 with self.lock:
-                                    self.audio_buffer = deque(maxlen=int(self.sample_rate * BUFFER_DURATION))
+                                    self.audio_buffer = AudioRingBuffer(int(self.sample_rate * self.window_seconds))
                                 self.stream_restart_requested = False
                                 self.stream_restart_requested_at = 0.0
                                 self.stream_restart_stale_seconds = 0.0

@@ -46,6 +46,17 @@ def handle_tab_changed(window, new_index: int, confirm_save: Callable[[str, str]
         ),
     )
 
+    # Settings and Advanced share fields (alert controls, moved app/logging fields)
+    # and are saved together, so either tab prompts if either has changes.
+    def any_settings_dirty(w) -> bool:
+        return settings_dirty(w) or advanced_dirty(w)
+
+    checks = tuple(
+        (target, any_settings_dirty if target in (window.settings_tab, window.advanced_tab) else fn, title, message,
+         window.save_all_settings if target in (window.settings_tab, window.advanced_tab) else action)
+        for target, fn, title, message, action in checks
+    )
+
     for target_widget, dirty_fn, title, message, save_action in checks:
         if previous_widget is target_widget and dirty_fn(window):
             if confirm_save(title, message):

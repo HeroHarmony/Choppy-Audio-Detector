@@ -37,12 +37,13 @@ class AlertTemplates:
     ongoing: str = DEFAULT_ONGOING_ALERT_TEMPLATE
     _formatter: Formatter = field(default_factory=Formatter, init=False, repr=False)
 
-    def template_for(self, detection_count: int, is_first_alert: bool) -> str:
+    def template_for(self, detection_count: int, is_first_alert: bool, severity: str | None = None) -> str:
         if not is_first_alert:
             return self.ongoing
-        if detection_count >= 12:
+        level = (severity or "").strip("[] ").lower() or severity_for_detection_count(detection_count).strip("[]").lower()
+        if level == "severe":
             return self.first_severe
-        if detection_count >= 8:
+        if level == "moderate":
             return self.first_moderate
         return self.first_minor
 
@@ -55,8 +56,15 @@ class AlertTemplates:
         confidence_threshold: int,
         device_name: str,
         timestamp: datetime | None = None,
+        severity: str | None = None,
     ) -> str:
-        severity = severity_for_detection_count(detection_count)
+        """Render an alert. ``severity`` ("minor"/"moderate"/"severe") overrides the
+        count-based label, for alerts whose count is not a glitch count (dropout-rate alerts)."""
+        severity_override = severity
+        if severity_override:
+            severity = f"[{severity_override.strip('[] ').upper()}]"
+        else:
+            severity = severity_for_detection_count(detection_count)
         context = {
             "severity": severity,
             "detection_count": detection_count,
@@ -65,7 +73,7 @@ class AlertTemplates:
             "device_name": device_name,
             "timestamp": (timestamp or datetime.now()).strftime("%Y-%m-%d %H:%M:%S"),
         }
-        return self.template_for(detection_count, is_first_alert).format(**context)
+        return self.template_for(detection_count, is_first_alert, severity_override).format(**context)
 
     def validate_all(self) -> list[str]:
         errors: list[str] = []

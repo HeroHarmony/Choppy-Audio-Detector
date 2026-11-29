@@ -7,6 +7,7 @@ import argparse
 from collections import deque
 import math
 import numbers
+import os
 from pathlib import Path
 import re
 import sys
@@ -91,6 +92,7 @@ from choppy_detector_gui.settings_controller import (
     apply_settings_to_controls as apply_settings_controls_controller,
 )
 from choppy_detector_gui.settings_save_service import save_all_settings as save_all_settings_service
+from choppy_detector_gui.alert_settings_controller import refresh_alert_controls, wire_alert_controls
 from choppy_detector_gui.tab_dirty_service import handle_tab_changed as handle_tab_changed_service
 from choppy_detector_gui.runtime_event_presenter import RuntimeEventPresenter
 from choppy_detector_gui.runtime_event_pipeline import RuntimeEventPipeline
@@ -105,12 +107,19 @@ from choppy_detector_gui.playground_analysis import (
     load_marker_sidecar_payload,
     load_wav_file,
     save_baseline_sidecar,
+    simulate_dropout_rate_alerts,
     save_marker_sidecar_payload,
     write_mono_wav_file,
     write_compact_report,
 )
+from choppy_detector_gui.marker_manager_service import (
+    build_marker_manager_entries,
+    build_marker_manager_save_payload,
+)
+from choppy_detector_gui.gui.dialogs.marker_manager_dialog import run_marker_manager_dialog
 from choppy_detector_gui.settings import (
     AppSettings,
+    default_settings_path,
     load_settings,
     save_settings,
 )
@@ -345,6 +354,10 @@ class MainWindow(QMainWindow):
         self._playground_preview_active_channel_index: int = 0
         self._playground_markers_by_path: dict[str, list[int]] = {}
         self._playground_warning_markers_by_path: dict[str, dict[str, list[int]]] = {}
+        # Log-only micro-dropout starts (ms) per file; shown on the timeline, never alert.
+        self._playground_dropout_markers_by_path: dict[str, list[int]] = {}
+        # Where a dropout-rate chat alert would fire (burst/sustained), per file.
+        self._playground_dropout_alert_markers_by_path: dict[str, list[int]] = {}
         self._playground_user_marker_details_by_path: dict[str, dict[int, dict[str, str]]] = {}
         self._playground_detected_marker_reviews_by_path: dict[str, dict[str, dict[int, dict[str, str]]]] = {}
         self._playground_baseline_profiles_by_path: dict[str, dict] = {}
@@ -384,6 +397,8 @@ class MainWindow(QMainWindow):
         apply_settings_controls_controller(self)
         apply_obs_settings_to_controls_controller(self)
         apply_advanced_controls_controller(self)
+        wire_alert_controls(self)
+        refresh_alert_controls(self)
         self.refresh_channel_options()
         self.update_meter_refresh_timer()
         self.update_twitch_status_from_settings()
@@ -511,6 +526,28 @@ class MainWindow(QMainWindow):
             ("max_alert_send_window_seconds", "Max send+retry window before giving up.", "float", 0.5, 60.0, 0.5),
             ("twitch_send_failures_for_pause", "Consecutive send failures before pausing alerts.", "int", 1, 20, 1),
             ("twitch_send_pause_seconds", "Pause duration when circuit breaker opens.", "float", 1.0, 600.0, 1.0),
+            ("post_fast_alerts", "Fast-burst alerts post to chat (Settings tab switch).", "bool", 0, 1, 1),
+            ("post_standard_alerts", "Standard-window alerts post to chat (Settings tab switch).", "bool", 0, 1, 1),
+            (
+                "enable_dropout_rate_alerts",
+                "Alert chat when brief dropouts come in a rapid burst (helicopter sound). Single drops never alert.",
+                "bool",
+                0,
+                1,
+                1,
+            ),
+            ("dropout_burst_window_seconds", "Window for counting a dropout burst.", "float", 5.0, 120.0, 1.0),
+            ("dropout_burst_min_count", "Dropouts within the burst window that trigger an alert.", "int", 2, 500, 1),
+            (
+                "enable_dropout_sustained_alerts",
+                "Send a softer [MINOR] alert when dropouts stay frequent for minutes.",
+                "bool",
+                0,
+                1,
+                1,
+            ),
+            ("dropout_sustained_window_seconds", "Window for counting sustained dropouts.", "float", 30.0, 1800.0, 10.0),
+            ("dropout_sustained_min_count", "Dropouts within the sustained window that trigger the softer alert.", "int", 2, 5000, 1),
         )
 
     def threshold_schema(self):
@@ -585,6 +622,7 @@ class MainWindow(QMainWindow):
             ("modulation_mid_silence_max_silence_ratio", "Maximum local silence ratio allowed for mid-silence modulation promotion.", "float", 0.0, 1.0, 0.01),
             ("modulation_mid_silence_max_gap_count", "Maximum silence-gap count allowed for mid-silence modulation promotion.", "int", 0, 10, 1),
             ("modulation_mid_silence_promotion_conf", "Confidence assigned when mid-silence modulation promotion triggers.", "float", 0.0, 1.0, 0.01),
+            ("modulation_mid_silence_min_freq_hz", "Minimum flutter frequency for mid-silence modulation promotion (band-edge peaks are usually natural rhythm).", "float", 0.0, 40.0, 0.5),
             ("modulation_burst_min_strength", "Minimum modulation strength for repeated modulation-burst candidates.", "float", 0.0, 30.0, 0.1),
             ("modulation_burst_min_depth", "Minimum modulation depth for repeated modulation-burst candidates.", "float", 0.0, 1.0, 0.01),
             ("modulation_burst_min_concentration", "Minimum modulation peak concentration for repeated modulation-burst candidates.", "float", 0.0, 1.0, 0.01),
@@ -951,6 +989,8 @@ class MainWindow(QMainWindow):
             self._playground_loaded_files = []
             self._playground_markers_by_path = {}
             self._playground_warning_markers_by_path = {}
+            self._playground_dropout_markers_by_path = {}
+            self._playground_dropout_alert_markers_by_path = {}
             self._playground_user_marker_details_by_path = {}
             self._playground_detected_marker_reviews_by_path = {}
             self._playground_baseline_profiles_by_path = {}
@@ -965,6 +1005,8 @@ class MainWindow(QMainWindow):
         self._remember_playground_last_dir([loaded_files[0].path])
         self._playground_markers_by_path = {}
         self._playground_warning_markers_by_path = {}
+        self._playground_dropout_markers_by_path = {}
+        self._playground_dropout_alert_markers_by_path = {}
         self._playground_user_marker_details_by_path = {}
         self._playground_detected_marker_reviews_by_path = {}
         self._playground_baseline_profiles_by_path = {}
@@ -975,6 +1017,12 @@ class MainWindow(QMainWindow):
                 loaded.path,
                 standard_markers_ms=list(marker_payload.get("detected_standard_ms", [])),
                 fast_markers_ms=list(marker_payload.get("detected_fast_ms", [])),
+            )
+            self._playground_dropout_markers_by_path[loaded.path] = list(
+                marker_payload.get("detected_dropout_ms", [])
+            )
+            self._playground_dropout_alert_markers_by_path[loaded.path] = list(
+                marker_payload.get("detected_dropout_alert_ms", [])
             )
             self._set_playground_user_marker_details(
                 loaded.path,
@@ -1323,7 +1371,25 @@ class MainWindow(QMainWindow):
                     }
         self._playground_detected_marker_reviews_by_path[path] = cleaned
 
-    def _derive_playground_warning_markers(self, result) -> tuple[list[int], list[int]]:
+    @staticmethod
+    def _playground_reports_dir(wav_path: str) -> Path:
+        """Reports go in a Reports folder beside the analyzed WAV.
+
+        The packaged app's working directory is "/" when launched from Finder, so the
+        old cwd-relative folder could not be written. Fall back to the app's settings
+        folder if the WAV's folder is read-only.
+        """
+        candidate = Path(wav_path).resolve().parent / "Reports"
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if os.access(candidate, os.W_OK):
+                return candidate
+        except OSError:
+            pass
+        return default_settings_path().parent / "Reports"
+
+    def _derive_playground_warning_markers(self, result) -> tuple[list[int], list[int], list[int]]:
+        """Where the live bot would post: standard, fast-burst and dropout-rate alerts."""
         alert = self.settings.advanced_alert_config if isinstance(self.settings.advanced_alert_config, dict) else {}
         confidence_threshold = float(alert.get("confidence_threshold", 70.0))
         detection_window_ms = int(round(float(alert.get("detection_window_seconds", 120.0)) * 1000.0))
@@ -1332,6 +1398,8 @@ class MainWindow(QMainWindow):
         fast_window_ms = int(round(float(alert.get("fast_alert_window_seconds", 15.0)) * 1000.0))
         fast_burst_required = max(1, int(alert.get("fast_alert_burst_detections", 4)))
         alert_cooldown_ms = max(1, int(alert.get("alert_cooldown_ms", 60_000)))
+        post_standard = bool(alert.get("post_standard_alerts", True))
+        post_fast = bool(alert.get("post_fast_alerts", True))
 
         counted_rows = [
             row
@@ -1342,10 +1410,23 @@ class MainWindow(QMainWindow):
         fast_hits: deque[int] = deque()
         standard_warning_markers: list[int] = []
         fast_warning_markers: list[int] = []
+        dropout_alert_markers: list[int] = []
         last_alert_ms = -10_000_000
 
-        for row in counted_rows:
-            event_time_ms = int(row.start_ms)
+        # Dropout-rate triggers share the alert cooldown with the other paths, as live.
+        dropout_triggers, _peak = simulate_dropout_rate_alerts(
+            list(getattr(result, "micro_dropouts", []) or []), alert
+        )
+        timeline: list[tuple[int, int, object]] = [(int(row.start_ms), 0, row) for row in counted_rows]
+        timeline.extend((int(t_ms), 1, None) for t_ms, _trigger in dropout_triggers)
+        timeline.sort(key=lambda item: (item[0], item[1]))
+
+        for event_time_ms, kind, row in timeline:
+            if kind == 1:
+                if (event_time_ms - last_alert_ms) >= alert_cooldown_ms:
+                    dropout_alert_markers.append(event_time_ms)
+                    last_alert_ms = event_time_ms
+                continue
             conf_pct = float(row.confidence_pct)
 
             if conf_pct >= confidence_threshold:
@@ -1361,16 +1442,20 @@ class MainWindow(QMainWindow):
             if (event_time_ms - last_alert_ms) < alert_cooldown_ms:
                 continue
 
-            if len(standard_hits) >= detections_for_alert:
+            if post_standard and len(standard_hits) >= detections_for_alert:
                 standard_warning_markers.append(event_time_ms)
                 last_alert_ms = event_time_ms
                 continue
 
-            if len(fast_hits) >= fast_burst_required:
+            if post_fast and len(fast_hits) >= fast_burst_required:
                 fast_warning_markers.append(event_time_ms)
                 last_alert_ms = event_time_ms
 
-        return sorted(set(standard_warning_markers)), sorted(set(fast_warning_markers))
+        return (
+            sorted(set(standard_warning_markers)),
+            sorted(set(fast_warning_markers)),
+            sorted(set(dropout_alert_markers)),
+        )
 
     def _sync_playground_progress_for_loaded(self, loaded: LoadedWavFile | None) -> None:
         if loaded is None:
@@ -1381,6 +1466,8 @@ class MainWindow(QMainWindow):
                 standard_markers_ms=[],
                 fast_markers_ms=[],
             )
+            self.playground_progress.set_dropout_markers_ms([])
+            self.playground_progress.set_dropout_alert_markers_ms([])
             self.playground_progress.set_marker_alert(active_marker_ms=None, flash_on=False)
             self._set_playground_seek_time_display(0)
             self._reset_playground_preview_meters()
@@ -1392,7 +1479,15 @@ class MainWindow(QMainWindow):
                 standard_markers_ms=[],
                 fast_markers_ms=[],
             )
+            self.playground_progress.set_dropout_markers_ms([])
+            self.playground_progress.set_dropout_alert_markers_ms([])
         else:
+            self.playground_progress.set_dropout_markers_ms(
+                list(self._playground_dropout_markers_by_path.get(loaded.path, []))
+            )
+            self.playground_progress.set_dropout_alert_markers_ms(
+                list(self._playground_dropout_alert_markers_by_path.get(loaded.path, []))
+            )
             self.playground_progress.set_markers_ms(list(self._playground_markers_by_path.get(loaded.path, [])))
             warning_standard, warning_fast = self._playground_current_warning_markers()
             self.playground_progress.set_detection_markers_ms(
@@ -1539,358 +1634,42 @@ class MainWindow(QMainWindow):
         if loaded is None:
             QMessageBox.information(self, "Marker manager", "No active loaded WAV context.")
             return
-
         user_markers = sorted(set(self._playground_markers_by_path.get(marker_path, [])))
         warning_payload = self._playground_warning_markers_by_path.get(marker_path, {})
-        detected_standard = sorted(set(warning_payload.get("standard", []))) if isinstance(warning_payload, dict) else []
-        detected_fast = sorted(set(warning_payload.get("fast", []))) if isinstance(warning_payload, dict) else []
+        detected_standard = (
+            sorted(set(warning_payload.get("standard", [])))
+            if isinstance(warning_payload, dict) else []
+        )
+        detected_fast = (
+            sorted(set(warning_payload.get("fast", [])))
+            if isinstance(warning_payload, dict) else []
+        )
         user_details = dict(self._playground_user_marker_details_by_path.get(marker_path, {}))
         detected_reviews = dict(
             self._playground_detected_marker_reviews_by_path.get(marker_path, {"standard": {}, "fast": {}})
         )
-        detected_standard_reviews = dict(detected_reviews.get("standard", {})) if isinstance(detected_reviews, dict) else {}
-        detected_fast_reviews = dict(detected_reviews.get("fast", {})) if isinstance(detected_reviews, dict) else {}
 
-        entries: list[dict[str, object]] = []
-        for marker_ms in user_markers:
-            entries.append(
-                {
-                    "source_kind": "user",
-                    "source_label": "User",
-                    "mode": "user",
-                    "marker_ms": int(marker_ms),
-                    "detail": dict(user_details.get(int(marker_ms), {})),
-                }
-            )
-        for marker_ms in detected_standard:
-            entries.append(
-                {
-                    "source_kind": "detected",
-                    "source_label": "Detected (standard)",
-                    "mode": "standard",
-                    "marker_ms": int(marker_ms),
-                    "detail": dict(detected_standard_reviews.get(int(marker_ms), {})),
-                }
-            )
-        for marker_ms in detected_fast:
-            entries.append(
-                {
-                    "source_kind": "detected",
-                    "source_label": "Detected (fast)",
-                    "mode": "fast",
-                    "marker_ms": int(marker_ms),
-                    "detail": dict(detected_fast_reviews.get(int(marker_ms), {})),
-                }
-            )
-
-        source_order = {"user": 0, "standard": 1, "fast": 2}
-        entries.sort(key=lambda it: (int(it["marker_ms"]), source_order.get(str(it["mode"]), 9)))
-
-        dialog = QDialog(self)
-        dialog.setWindowTitle(f"Manage Markers - {Path(loaded.path).name}")
-        dialog.setModal(True)
-        dialog.resize(980, 520)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(
-            QLabel(
-                "Review marker labels. Detected rows can be marked as false positives and optionally promoted to user markers."
-            )
+        entries = build_marker_manager_entries(
+            user_markers=user_markers,
+            detected_standard=detected_standard,
+            detected_fast=detected_fast,
+            user_details=user_details,
+            detected_reviews=detected_reviews,
         )
 
-        table = QTableWidget(len(entries), 8, dialog)
-        table.setHorizontalHeaderLabels(
-            ["Source", "Time", "Severity ⓘ", "Type ⓘ", "Shape ⓘ", "Review ⓘ", "Notes", "Promote ⓘ"]
-        )
-        header_tooltips = {
-            2: "Severity for this marker: low, medium, or high impact glitch.",
-            3: "Closest glitch type: cut/drop, texture/flutter, quiet/muffled, or unsure.",
-            4: "Approximate pattern length: single, burst, or sustained.",
-            5: "Detected-marker review: confirmed, false_positive, or unsure.",
-            7: "For detected markers only: copy this marker into user markers on save.",
-        }
-        for col_idx, tooltip_text in header_tooltips.items():
-            header_item = table.horizontalHeaderItem(col_idx)
-            if header_item is not None:
-                header_item.setToolTip(tooltip_text)
-        table.verticalHeader().setVisible(False)
-        table.setAlternatingRowColors(True)
-        table.setSortingEnabled(False)
-        table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SingleSelection)
-        table.setEditTriggers(
-            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
-        )
-
-        severity_options = ["", "low", "medium", "high"]
-        type_options = ["", "cut/drop", "texture/flutter", "quiet/muffled", "unsure"]
-        shape_options = ["", "single", "burst", "sustained"]
-        review_options = ["", "confirmed", "false_positive", "unsure"]
-        combo_input_height = max(20, min(24, table.fontMetrics().height() + 6))
-        row_height = combo_input_height + 8
-
-        row_models: list[dict[str, object]] = []
-
-        class _CompactComboItemDelegate(QStyledItemDelegate):
-            def sizeHint(self, option, index):
-                hinted = super().sizeHint(option, index)
-                text_height = option.fontMetrics.height() + 4
-                return QSize(hinted.width(), max(18, min(22, text_height)))
-
-        def _type_tooltip(selected_type: str) -> str:
-            selected = str(selected_type or "").strip()
-            selected_line = f"Selected: {selected or '(none)'}"
-            return (
-                f"{selected_line}\n\n"
-                "Type guide (choose closest match):\n"
-                "• cut/drop: abrupt cutout, jump, or hard discontinuity in audio.\n"
-                "• texture/flutter: robotic, buzzy, warbly, helicopter-like texture.\n"
-                "• quiet/muffled: sudden dullness, reduced presence, or low-volume veil.\n"
-                "• unsure: glitch is heard, but type is unclear.\n\n"
-                "Tip: Use Notes for extra detail (for example 'only on sibilants' or 'during music peaks')."
-            )
-
-        def _severity_tooltip(selected_severity: str) -> str:
-            selected = str(selected_severity or "").strip()
-            selected_line = f"Selected: {selected or '(none)'}"
-            return (
-                f"{selected_line}\n\n"
-                "Severity guide:\n"
-                "• low: brief/minor artifact; easy to miss, low impact.\n"
-                "• medium: clearly audible glitch; noticeable quality drop.\n"
-                "• high: severe or disruptive glitch; major listening impact.\n\n"
-                "Tip: Judge impact on listener experience, not only raw loudness."
-            )
-
-        def _shape_tooltip(selected_shape: str) -> str:
-            selected = str(selected_shape or "").strip()
-            selected_line = f"Selected: {selected or '(none)'}"
-            return (
-                f"{selected_line}\n\n"
-                "Shape guide:\n"
-                "• single: one isolated hit/click/drop moment.\n"
-                "• burst: several quick hits clustered together.\n"
-                "• sustained: continuous or lingering degradation.\n\n"
-                "Tip: Pick the closest temporal pattern even if boundaries are fuzzy."
-            )
-
-        def _review_tooltip(selected_review: str) -> str:
-            selected = str(selected_review or "").strip()
-            selected_line = f"Selected: {selected or '(none)'}"
-            return (
-                f"{selected_line}\n\n"
-                "Review guide:\n"
-                "• confirmed: valid glitch detection.\n"
-                "• false_positive: detector flagged it, but not a true glitch.\n"
-                "• unsure: needs more listening/context before deciding.\n\n"
-                "Tip: Use false_positive to improve future detector tuning."
-            )
-
-        def _build_combo(options: list[str], value: str) -> QComboBox:
-            combo = QComboBox()
-            combo.setStyleSheet("QComboBox { combobox-popup: 0; }")
-            popup_view = QListView(combo)
-            popup_view.setWordWrap(False)
-            popup_view.setUniformItemSizes(True)
-            popup_view.setSpacing(0)
-            popup_view.setItemDelegate(_CompactComboItemDelegate(popup_view))
-            popup_view.setStyleSheet(
-                "QListView::item { height: 19px; padding: 0px 6px; margin: 0px; }"
-            )
-            combo.setView(popup_view)
-            for opt in options:
-                combo.addItem(opt)
-            combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            combo.setFixedHeight(combo_input_height)
-            combo.setMaxVisibleItems(10)
-            idx = combo.findText(str(value or ""))
-            combo.setCurrentIndex(idx if idx >= 0 else 0)
-            return combo
-
-        for row_idx, entry in enumerate(entries):
-            source_kind = str(entry.get("source_kind", "user"))
-            marker_ms = int(entry.get("marker_ms", 0))
-            detail = dict(entry.get("detail", {}))
-
-            source_item = QTableWidgetItem(str(entry.get("source_label", "")))
-            source_item.setFlags(source_item.flags() & ~Qt.ItemIsEditable)
-            table.setItem(row_idx, 0, source_item)
-
-            time_item = QTableWidgetItem(self._format_playground_time_hms_ms(marker_ms))
-            time_item.setFlags(time_item.flags() & ~Qt.ItemIsEditable)
-            time_item.setData(Qt.UserRole, marker_ms)
-            time_item.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
-            time_item.setToolTip("Click to play marker preview (2s).")
-            table.setItem(row_idx, 1, time_item)
-
-            severity_combo = _build_combo(severity_options, str(detail.get("severity", "")))
-            type_combo = _build_combo(type_options, str(detail.get("type", "")))
-            shape_combo = _build_combo(shape_options, str(detail.get("shape", "")))
-            review_combo = _build_combo(review_options, str(detail.get("review", "")))
-            notes_item = QTableWidgetItem(str(detail.get("notes", "")))
-            promote_check = QCheckBox()
-            promote_check.setChecked(False)
-            severity_combo.setToolTip(_severity_tooltip(severity_combo.currentText()))
-            severity_combo.currentTextChanged.connect(
-                lambda text, combo=severity_combo: combo.setToolTip(_severity_tooltip(text))
-            )
-            type_combo.setToolTip(_type_tooltip(type_combo.currentText()))
-            type_combo.currentTextChanged.connect(
-                lambda text, combo=type_combo: combo.setToolTip(_type_tooltip(text))
-            )
-            shape_combo.setToolTip(_shape_tooltip(shape_combo.currentText()))
-            shape_combo.currentTextChanged.connect(
-                lambda text, combo=shape_combo: combo.setToolTip(_shape_tooltip(text))
-            )
-            review_combo.setToolTip(_review_tooltip(review_combo.currentText()))
-            review_combo.currentTextChanged.connect(
-                lambda text, combo=review_combo: combo.setToolTip(_review_tooltip(text))
-            )
-
-            if source_kind == "user":
-                promote_check.setEnabled(False)
-            else:
-                review_combo.setEnabled(True)
-                promote_check.setEnabled(True)
-
-            table.setCellWidget(row_idx, 2, severity_combo)
-            table.setCellWidget(row_idx, 3, type_combo)
-            table.setCellWidget(row_idx, 4, shape_combo)
-            table.setCellWidget(row_idx, 5, review_combo)
-            table.setItem(row_idx, 6, notes_item)
-            table.setCellWidget(row_idx, 7, promote_check)
-
-            row_models.append(
-                {
-                    "entry": entry,
-                    "severity": severity_combo,
-                    "type": type_combo,
-                    "shape": shape_combo,
-                    "review": review_combo,
-                    "promote": promote_check,
-                }
-            )
-
-        table.resizeColumnsToContents()
-        table.setColumnWidth(0, max(150, table.columnWidth(0)))
-        table.setColumnWidth(1, max(120, table.columnWidth(1)))
-        table.setColumnWidth(2, max(120, table.columnWidth(2)))
-        table.setColumnWidth(3, max(200, table.columnWidth(3)))
-        table.setColumnWidth(4, max(120, table.columnWidth(4)))
-        table.setColumnWidth(5, max(150, table.columnWidth(5)))
-        table.setColumnWidth(6, max(220, table.columnWidth(6)))
-        table.setColumnWidth(7, max(85, table.columnWidth(7)))
-        table.setColumnWidth(0, max(120, table.columnWidth(0) - 20))
-        # Compact the four marker-input columns by 50px each.
-        table.setColumnWidth(2, max(90, table.columnWidth(2) - 50))
-        table.setColumnWidth(3, max(150, table.columnWidth(3) - 50))
-        table.setColumnWidth(4, max(90, table.columnWidth(4) - 50))
-        table.setColumnWidth(5, max(110, table.columnWidth(5) - 50))
-        header = table.horizontalHeader()
-        for fixed_col in (0, 1, 2, 3, 4, 5, 7):
-            header.setSectionResizeMode(fixed_col, QHeaderView.Fixed)
-        header.setSectionResizeMode(6, QHeaderView.Stretch)
-        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        for row_idx in range(table.rowCount()):
-            table.setRowHeight(row_idx, row_height)
-
-        def _fit_combo_popup(
-            combo: QComboBox,
-            *,
-            min_width: int = 110,
-            max_width: int = 220,
-            extra_padding: int = 24,
-        ) -> None:
-            longest = 0
-            for idx in range(combo.count()):
-                longest = max(longest, combo.fontMetrics().horizontalAdvance(combo.itemText(idx)))
-            popup_width = max(int(min_width), int(longest + extra_padding))
-            popup_width = min(popup_width, int(max_width))
-            popup_view = combo.view()
-            if popup_view is not None:
-                popup_view.setFixedWidth(popup_width)
-
-        for model in row_models:
-            severity_combo = model["severity"]
-            type_combo = model["type"]
-            shape_combo = model["shape"]
-            review_combo = model["review"]
-            if isinstance(severity_combo, QComboBox):
-                _fit_combo_popup(severity_combo, min_width=110, max_width=160)
-            if isinstance(type_combo, QComboBox):
-                _fit_combo_popup(type_combo, min_width=125, max_width=180)
-            if isinstance(shape_combo, QComboBox):
-                _fit_combo_popup(shape_combo, min_width=110, max_width=160)
-            if isinstance(review_combo, QComboBox):
-                _fit_combo_popup(review_combo, min_width=120, max_width=175)
-
-        active_preview_row: int | None = None
-        preview_reset_timer = QTimer(dialog)
-        preview_reset_timer.setSingleShot(True)
-
-        def _set_time_cell_preview_state(row_index: int, *, playing: bool) -> None:
-            time_item = table.item(row_index, 1)
-            if time_item is None:
-                return
-            if playing:
-                time_item.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
-                time_item.setToolTip("Click to stop marker preview.")
-            else:
-                time_item.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
-                time_item.setToolTip("Click to play marker preview (2s).")
-
-        def _clear_active_preview_state() -> None:
-            nonlocal active_preview_row
-            if active_preview_row is not None:
-                _set_time_cell_preview_state(active_preview_row, playing=False)
-            active_preview_row = None
-            preview_reset_timer.stop()
-
-        def _stop_marker_preview() -> None:
-            if SOUNDDEVICE_AVAILABLE:
-                try:
-                    sd.stop()
-                except Exception:
-                    pass
-            _clear_active_preview_state()
-
-        def _jump_to_row(row_index: int, _column: int) -> None:
-            if row_index < 0 or row_index >= table.rowCount():
-                return
-            marker_item = table.item(row_index, 1)
-            if marker_item is None:
-                return
-            marker_ms = int(marker_item.data(Qt.UserRole) or 0)
-            self.seek_playground_preview(marker_ms)
-
-        def _play_marker_preview(row_index: int, column_index: int) -> None:
-            nonlocal active_preview_row
-            if column_index != 1:
-                return
-            if row_index < 0 or row_index >= table.rowCount():
-                return
-            if active_preview_row is not None and active_preview_row == row_index:
-                _stop_marker_preview()
-                return
-            marker_item = table.item(row_index, 1)
-            if marker_item is None:
-                return
-            marker_ms = int(marker_item.data(Qt.UserRole) or 0)
-            _stop_marker_preview()
-            self.seek_playground_preview(marker_ms)
+        def _start_preview(marker_ms: int) -> int:
             if not SOUNDDEVICE_AVAILABLE:
-                return
-
+                return 0
             channel_idx = max(0, min(self.playground_channel_spin.value() - 1, loaded.channel_count - 1))
             audio = loaded.samples[:, channel_idx]
             if int(audio.size) <= 0:
-                return
-
+                return 0
             preview_preroll_ms = 300
             preview_postroll_ms = 1700
-            snippet_start_ms = max(0, marker_ms - preview_preroll_ms)
-            snippet_end_ms = min(int(loaded.duration_ms), marker_ms + preview_postroll_ms)
+            snippet_start_ms = max(0, int(marker_ms) - preview_preroll_ms)
+            snippet_end_ms = min(int(loaded.duration_ms), int(marker_ms) + preview_postroll_ms)
             if snippet_end_ms <= snippet_start_ms:
-                return
+                return 0
 
             start_sample = int(round((snippet_start_ms / 1000.0) * float(loaded.sample_rate)))
             end_sample = int(round((snippet_end_ms / 1000.0) * float(loaded.sample_rate)))
@@ -1898,8 +1677,7 @@ class MainWindow(QMainWindow):
             end_sample = max(start_sample + 1, min(end_sample, int(audio.shape[0])))
             snippet = audio[start_sample:end_sample]
             if int(snippet.size) <= 0:
-                return
-
+                return 0
             try:
                 sd.stop()
             except Exception:
@@ -1907,88 +1685,48 @@ class MainWindow(QMainWindow):
             try:
                 sd.play(snippet, samplerate=loaded.sample_rate, blocking=False)
             except Exception:
-                return
-            active_preview_row = row_index
-            _set_time_cell_preview_state(row_index, playing=True)
-            snippet_duration_ms = int(round((int(snippet.size) / float(loaded.sample_rate)) * 1000.0))
-            preview_reset_timer.start(max(120, snippet_duration_ms + 80))
+                return 0
+            return int(round((int(snippet.size) / float(loaded.sample_rate)) * 1000.0))
 
-        table.cellDoubleClicked.connect(_jump_to_row)
-        table.cellClicked.connect(_play_marker_preview)
-        preview_reset_timer.timeout.connect(_clear_active_preview_state)
-        dialog.finished.connect(lambda _code: _stop_marker_preview())
-        layout.addWidget(table, stretch=1)
+        def _stop_preview() -> None:
+            if SOUNDDEVICE_AVAILABLE:
+                try:
+                    sd.stop()
+                except Exception:
+                    pass
 
-        button_box = QDialogButtonBox(dialog)
-        save_btn = button_box.addButton("Save Labels", QDialogButtonBox.AcceptRole)
-        cancel_btn = button_box.addButton(QDialogButtonBox.Cancel)
-        layout.addWidget(button_box)
+        dialog_result = run_marker_manager_dialog(
+            parent=self,
+            wav_path=loaded.path,
+            entries=entries,
+            format_time=self._format_playground_time_hms_ms,
+            on_seek_marker=self.seek_playground_preview,
+            on_start_preview=_start_preview,
+            on_stop_preview=_stop_preview,
+        )
+        if dialog_result is None:
+            return
 
-        def _on_save() -> None:
-            new_user_markers = set(user_markers)
-            new_user_details: dict[int, dict[str, str]] = {}
-            new_detected_reviews: dict[str, dict[int, dict[str, str]]] = {"standard": {}, "fast": {}}
-
-            for row_idx, model in enumerate(row_models):
-                entry = dict(model.get("entry", {}))
-                marker_ms = int(entry.get("marker_ms", 0))
-                source_kind = str(entry.get("source_kind", "user"))
-                mode = str(entry.get("mode", "user"))
-                severity = str(model["severity"].currentText()).strip()
-                glitch_type = str(model["type"].currentText()).strip()
-                shape = str(model["shape"].currentText()).strip()
-                review = str(model["review"].currentText()).strip()
-                notes_item = table.item(row_idx, 6)
-                notes = str(notes_item.text()).strip() if notes_item is not None else ""
-                promote = bool(model["promote"].isChecked())
-
-                if source_kind == "user":
-                    new_user_details[marker_ms] = {
-                        "severity": severity,
-                        "type": glitch_type,
-                        "shape": shape,
-                        "notes": notes,
-                    }
-                    continue
-
-                if mode not in ("standard", "fast"):
-                    continue
-                new_detected_reviews[mode][marker_ms] = {
-                    "review": review,
-                    "severity": severity,
-                    "type": glitch_type,
-                    "shape": shape,
-                    "notes": notes,
-                }
-                if promote:
-                    new_user_markers.add(marker_ms)
-                    new_user_details[marker_ms] = {
-                        "severity": severity,
-                        "type": glitch_type,
-                        "shape": shape,
-                        "notes": notes,
-                    }
-
-            self._set_playground_markers(marker_path, sorted(new_user_markers))
-            self._set_playground_user_marker_details(
-                marker_path,
-                details_by_marker_ms=new_user_details,
-            )
-            self._set_playground_detected_marker_reviews(
-                marker_path,
-                reviews_by_mode=new_detected_reviews,
-            )
-            self._save_playground_markers_for_loaded()
-            self.append_console(
-                f"Marker labels saved for {Path(marker_path).name}: "
-                f"user={len(new_user_markers)}, detected-standard={len(detected_standard)}, "
-                f"detected-fast={len(detected_fast)}"
-            )
-            dialog.accept()
-
-        save_btn.clicked.connect(_on_save)
-        cancel_btn.clicked.connect(lambda: dialog.reject())
-        dialog.exec()
+        save_payload = build_marker_manager_save_payload(
+            base_user_markers=user_markers,
+            entries=entries,
+            row_values=list(dialog_result.row_values),
+        )
+        self._set_playground_markers(marker_path, list(save_payload.user_markers))
+        self._set_playground_user_marker_details(
+            marker_path,
+            details_by_marker_ms=save_payload.user_details,
+        )
+        self._set_playground_detected_marker_reviews(
+            marker_path,
+            reviews_by_mode=save_payload.detected_reviews,
+        )
+        self._save_playground_markers_for_loaded()
+        self.append_console(
+            f"Marker labels saved for {Path(marker_path).name}: "
+            f"user={len(save_payload.user_markers)}, detected-standard={len(detected_standard)}, "
+            f"detected-fast={len(detected_fast)}"
+        )
 
     def update_playground_controls(self) -> None:
         file_count = len(self._playground_loaded_files)
@@ -2594,8 +2332,8 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.addWidget(
             QLabel(
-                "Batch analysis finished. Select expected outcomes for any unlabeled files, "
-                "then click Finalize Reports."
+                "Batch analysis finished. Select expected outcomes for any unlabeled files "
+                "(auto-labeled rows can be changed too), then click Finalize Reports."
             )
         )
 
@@ -2629,17 +2367,26 @@ class MainWindow(QMainWindow):
                 inferred_expected, inferred_source = marker_inferred
                 row["inferred_expected"] = inferred_expected
                 row["inferred_source"] = inferred_source
+            selector = QComboBox()
             if inferred_expected is None:
-                selector = QComboBox()
                 selector.addItem("Choose...", None)
                 selector.addItem("No glitch detected", False)
                 selector.addItem("Glitch detected", True)
-                grid.addWidget(selector, idx, 1)
-                pending_selectors.append((loaded.path, selector))
             else:
-                expected_text = "Glitch detected" if bool(inferred_expected) else "No glitch detected"
-                auto_label = QLabel(f"Auto ({inferred_source}): {expected_text}")
-                grid.addWidget(auto_label, idx, 1)
+                # Prefill with the auto-inferred outcome, but keep it overridable so a
+                # tagged file can still be marked clean (e.g. to record a false positive).
+                auto_suffix = f" (auto: {inferred_source})"
+                selector.addItem("No glitch detected" + ("" if inferred_expected else auto_suffix), False)
+                selector.addItem("Glitch detected" + (auto_suffix if inferred_expected else ""), True)
+                selector.setCurrentIndex(1 if bool(inferred_expected) else 0)
+                selector.setToolTip(
+                    "Auto-set from "
+                    f"{'marker(s)' if inferred_source == 'markers' else 'filename tag'}; "
+                    "change it if the auto label is wrong."
+                )
+            grid.addWidget(selector, idx, 1)
+            pending_selectors.append((loaded.path, selector))
+            if inferred_expected is not None:
                 self.append_console(
                     f"Batch expected outcome auto-set from "
                     f"{'marker(s)' if inferred_source == 'markers' else 'filename tag'}: "
@@ -2691,9 +2438,6 @@ class MainWindow(QMainWindow):
                     return
             for row in analysis_rows:
                 inferred_expected = row["inferred_expected"]
-                if inferred_expected is not None:
-                    row["expected_glitch"] = bool(inferred_expected)
-                    continue
                 loaded = row["loaded"]
                 assert isinstance(loaded, LoadedWavFile)
                 chosen = None
@@ -2702,6 +2446,13 @@ class MainWindow(QMainWindow):
                         chosen = selector.currentData()
                         break
                 row["expected_glitch"] = bool(chosen)
+                if inferred_expected is not None and bool(chosen) != bool(inferred_expected):
+                    self.append_console(
+                        f"Batch expected outcome overridden: "
+                        f"{'glitch' if bool(chosen) else 'clean'} "
+                        f"(auto was {'glitch' if bool(inferred_expected) else 'clean'}) "
+                        f"for {Path(loaded.path).name}"
+                    )
             dialog.accept()
 
         finalize_btn.clicked.connect(finalize_clicked)
@@ -2769,6 +2520,14 @@ class MainWindow(QMainWindow):
             f"TP: {true_pos} TN: {true_neg} FP: {false_pos} FN: {false_neg} | "
             f"Reports: {len(primary_report_paths)}"
         )
+        micro_total = sum(
+            len(getattr(row["result"], "micro_dropouts", []) or [])
+            for row in analysis_rows
+            if row.get("result") is not None
+        )
+        summary = f"{summary} | Micro-dropouts (log only): {micro_total}"
+        if primary_report_paths:
+            summary = f"{summary} | Folder: {Path(primary_report_paths[0]).parent}"
         if prod_report_paths:
             summary = f"{summary} | Legacy reports: {len(prod_report_paths)}"
         self.playground_analysis_summary.setPlainText(summary)
@@ -3028,8 +2787,18 @@ class MainWindow(QMainWindow):
         update_ui: bool = True,
     ) -> tuple[Path, str, bool]:
         rows = result.rows
+        dropout_markers = [int(d.start_ms) for d in getattr(result, "micro_dropouts", []) or []]
+        self._playground_dropout_markers_by_path[result.file.path] = dropout_markers
+        marker_path = self._playground_marker_context_path()
+        if marker_path is not None and marker_path == result.file.path and not self._playground_batch_mode():
+            self.playground_progress.set_dropout_markers_ms(dropout_markers)
         if record_warning_markers:
-            standard_warning_markers, fast_warning_markers = self._derive_playground_warning_markers(result)
+            standard_warning_markers, fast_warning_markers, dropout_alert_markers = (
+                self._derive_playground_warning_markers(result)
+            )
+            self._playground_dropout_alert_markers_by_path[result.file.path] = dropout_alert_markers
+            if marker_path is not None and marker_path == result.file.path and not self._playground_batch_mode():
+                self.playground_progress.set_dropout_alert_markers_ms(dropout_alert_markers)
             self._set_playground_warning_markers(
                 result.file.path,
                 standard_markers_ms=standard_warning_markers,
@@ -3054,6 +2823,8 @@ class MainWindow(QMainWindow):
                 detected_marker_reviews=dict(
                     detected_reviews if isinstance(detected_reviews, dict) else {"standard": {}, "fast": {}}
                 ),
+                detected_dropout_ms=dropout_markers,
+                detected_dropout_alert_ms=dropout_alert_markers,
             )
         if update_ui:
             self.playground_table.setRowCount(len(rows))
@@ -3089,7 +2860,7 @@ class MainWindow(QMainWindow):
         report_path = write_compact_report(
             result,
             self.settings,
-            reports_dir=Path.cwd() / "Reports",
+            reports_dir=self._playground_reports_dir(result.file.path),
             expected_glitch=expected_glitch,
             report_stem=report_stem,
             markers_ms=markers_ms,
@@ -3111,7 +2882,8 @@ class MainWindow(QMainWindow):
                 f"Dedup detections: {result.deduped_detection_count} | "
                 f"Warm-up suppressed: {result.warmup_suppressed_count} | "
                 f"Max conf: {result.max_confidence_pct:.1f}% | Avg conf: {result.average_confidence_pct:.1f}% | "
-                f"Baseline: {result.baseline_source} | Outcome: {eval_label} | Report: {report_path}"
+                f"Baseline: {result.baseline_source} | Outcome: {eval_label} | "
+                f"Micro-dropouts (log only): {len(dropout_markers)} | Report: {report_path}"
             )
         self.append_console(
             f"Playground {source_label} analysis complete: {result.file.path} "
@@ -3121,6 +2893,13 @@ class MainWindow(QMainWindow):
             f"Playground expectation check: expected={'glitch' if expected_glitch else 'clean'}, "
             f"detected={'glitch' if detected_glitch else 'clean'} ({eval_label})"
         )
+        micro = list(getattr(result, "micro_dropouts", []) or [])
+        if micro:
+            longest = max(d.duration_ms for d in micro)
+            self.append_console(
+                f"Playground micro-dropouts (log only, never alert): {len(micro)} in "
+                f"{Path(result.file.path).name}, longest {longest} ms"
+            )
         self.append_console(f"Playground report saved: {report_path}")
         return report_path, eval_label, detected_glitch
 
@@ -3511,8 +3290,8 @@ class MainWindow(QMainWindow):
             self.update_obs_controls_enabled()
 
     def save_advanced_settings(self) -> None:
-        collect_advanced_from_controls_controller(self)
-        save_settings(self.settings)
+        # Advanced also holds app/logging fields moved from Settings, so save everything.
+        self.save_all_settings()
         self.append_console("Advanced settings saved.")
 
     def reset_advanced_defaults(self) -> None:
@@ -3532,6 +3311,7 @@ class MainWindow(QMainWindow):
             return
         reset_advanced_defaults_controller(self)
         apply_advanced_controls_controller(self)
+        refresh_alert_controls(self)
         save_settings(self.settings)
         self.append_console("Advanced settings reset to defaults.")
 
@@ -3806,6 +3586,12 @@ class MainWindow(QMainWindow):
     def format_event(self, event_type: str, data: dict[str, object]) -> str:
         if event_type == "glitch.detected":
             return f"Glitch detected: {data.get('confidence')}% - {data.get('reasons')}"
+        if event_type == "dropouts.rate_alert":
+            kind = "burst" if data.get("path") == "dropout_burst" else "sustained"
+            return (
+                f"Dropout {kind}: {data.get('count')} brief dropouts in {data.get('window_seconds')}s "
+                f"(~{data.get('per_minute')}/min, {data.get('severity')})"
+            )
         if event_type == "device.changed":
             return f"Device changed: {data.get('old_device')} -> {data.get('new_device')}"
         if event_type == "monitoring.started":

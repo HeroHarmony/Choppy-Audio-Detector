@@ -18,6 +18,8 @@ class MarkerProgressBar(QWidget):
         self._markers_ms: list[int] = []
         self._warning_standard_markers_ms: list[int] = []
         self._warning_fast_markers_ms: list[int] = []
+        self._dropout_markers_ms: list[int] = []
+        self._dropout_alert_markers_ms: list[int] = []
         self._active_marker_ms: int | None = None
         self._flash_on = False
         self._marker_click_tolerance_px = 9.0
@@ -48,6 +50,16 @@ class MarkerProgressBar(QWidget):
         fast_cleaned = sorted({max(0, min(int(v), self._duration_ms)) for v in fast_markers_ms})
         self._warning_standard_markers_ms = standard_cleaned
         self._warning_fast_markers_ms = fast_cleaned
+        self.update()
+
+    def set_dropout_markers_ms(self, markers_ms: list[int]) -> None:
+        """Log-only micro-dropouts, drawn as thin ticks across the middle of the track."""
+        self._dropout_markers_ms = sorted({max(0, min(int(v), self._duration_ms)) for v in markers_ms})
+        self.update()
+
+    def set_dropout_alert_markers_ms(self, markers_ms: list[int]) -> None:
+        """Where a dropout-rate chat alert would fire (purple dots, top edge)."""
+        self._dropout_alert_markers_ms = sorted({max(0, min(int(v), self._duration_ms)) for v in markers_ms})
         self.update()
 
     def set_marker_alert(self, *, active_marker_ms: int | None, flash_on: bool) -> None:
@@ -92,6 +104,15 @@ class MarkerProgressBar(QWidget):
         painter.setPen(QPen(border_color, 1.6))
         painter.drawRoundedRect(track_rect, 4, 4)
 
+        if self._dropout_markers_ms:
+            tick_pen = QPen(QColor("#4dd0c8"), 1.6)
+            painter.setPen(tick_pen)
+            mid_y = track_rect.center().y()
+            for marker_ms in self._dropout_markers_ms:
+                marker_ratio = max(0.0, min(1.0, marker_ms / float(max(1, self._duration_ms))))
+                x = track_rect.x() + track_rect.width() * marker_ratio
+                painter.drawLine(QPointF(x, mid_y - 5.0), QPointF(x, mid_y + 5.0))
+
         warning_y = track_rect.y() + 6.0
         for marker_ms in self._warning_standard_markers_ms:
             marker_ratio = max(0.0, min(1.0, marker_ms / float(max(1, self._duration_ms))))
@@ -105,6 +126,13 @@ class MarkerProgressBar(QWidget):
             x = track_rect.x() + track_rect.width() * marker_ratio
             painter.setBrush(QColor("#ffb347"))
             painter.setPen(QPen(QColor("#2b1b10"), 1.0))
+            painter.drawEllipse(QPointF(x, warning_y), 3.6, 3.6)
+
+        for marker_ms in self._dropout_alert_markers_ms:
+            marker_ratio = max(0.0, min(1.0, marker_ms / float(max(1, self._duration_ms))))
+            x = track_rect.x() + track_rect.width() * marker_ratio
+            painter.setBrush(QColor("#b388ff"))
+            painter.setPen(QPen(QColor("#1d1030"), 1.0))
             painter.drawEllipse(QPointF(x, warning_y), 3.6, 3.6)
 
         user_marker_y = track_rect.bottom() - 6.0

@@ -50,6 +50,17 @@ DEFAULT_ALERT_CONFIG = {
     "max_alert_send_window_seconds": 8.0,
     "twitch_send_failures_for_pause": 3,
     "twitch_send_pause_seconds": 60.0,
+    # Which alert paths may post to chat (Settings tab switches).
+    "post_standard_alerts": True,
+    "post_fast_alerts": True,
+    # Dropout-rate alerts: chat alert only when brief dropouts come in a burst
+    # (helicopter sound) or stay frequent; single drops are logged only.
+    "enable_dropout_rate_alerts": True,
+    "dropout_burst_window_seconds": 20.0,
+    "dropout_burst_min_count": 15,
+    "enable_dropout_sustained_alerts": True,
+    "dropout_sustained_window_seconds": 180.0,
+    "dropout_sustained_min_count": 45,
 }
 
 DEFAULT_THRESHOLDS = {
@@ -123,6 +134,7 @@ DEFAULT_THRESHOLDS = {
     "modulation_mid_silence_max_silence_ratio": 0.55,
     "modulation_mid_silence_max_gap_count": 0,
     "modulation_mid_silence_promotion_conf": 0.76,
+    "modulation_mid_silence_min_freq_hz": 17.0,
     "modulation_burst_min_strength": 8.5,
     "modulation_burst_min_depth": 0.44,
     "modulation_burst_min_concentration": 0.20,

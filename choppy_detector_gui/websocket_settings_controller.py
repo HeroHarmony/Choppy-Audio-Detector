@@ -25,6 +25,7 @@ def apply_obs_settings_to_controls(window) -> None:
     window.obs_baseline_min_dwell_sec.setValue(obs_settings.baseline_rebuild_min_dwell_sec)
     window.obs_baseline_exit_delay_sec.setValue(obs_settings.baseline_rebuild_delay_sec)
     window.obs_baseline_cooldown_sec.setValue(obs_settings.baseline_rebuild_cooldown_sec)
+    window.obs_pause_scenes.setText(", ".join(obs_settings.pause_detection_scenes))
     window.set_obs_target_sources(obs_settings.target_sources or ([obs_settings.target_source] if obs_settings.target_source else []))
     window.refresh_obs_scenes()
     if obs_settings.baseline_rebuild_scene:
@@ -60,6 +61,7 @@ def collect_obs_from_controls(window) -> None:
         baseline_rebuild_cooldown_sec=window.obs_baseline_cooldown_sec.value(),
         scene_value=window.obs_target_scene.currentText(),
         source_values=window.obs_target_sources(),
+        pause_scenes_value=window.obs_pause_scenes.text(),
     )
     apply_form_values_to_settings(values, window.settings.obs_websocket)
     update_obs_bundle_network_notice(window)
@@ -82,6 +84,7 @@ def websocket_dirty(window) -> bool:
         baseline_rebuild_cooldown_sec=window.obs_baseline_cooldown_sec.value(),
         scene_value=window.obs_target_scene.currentText(),
         source_values=window.obs_target_sources(),
+        pause_scenes_value=window.obs_pause_scenes.text(),
     )
     return is_form_dirty(window.settings.obs_websocket, current)
 

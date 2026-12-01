@@ -3134,6 +3134,7 @@ class MainWindow(QMainWindow):
             self.obs_baseline_min_dwell_sec,
             self.obs_baseline_exit_delay_sec,
             self.obs_baseline_cooldown_sec,
+            self.obs_pause_scenes,
             self.obs_save_button,
         )
         for widget in widgets:
@@ -3178,7 +3179,8 @@ class MainWindow(QMainWindow):
         """Cache OBS's program scene while monitoring, when something needs it."""
         settings = self.settings.obs_websocket
         wanted = bool(self.settings.save_clip_on_alert) or bool(
-            settings.enabled and settings.baseline_rebuild_on_scene_exit_enabled
+            settings.enabled
+            and (settings.baseline_rebuild_on_scene_exit_enabled or settings.pause_detection_scenes)
         )
         if not wanted or not self.obs_service.is_connected or not self.runtime.is_running:
             self._current_obs_scene = ""
@@ -3215,8 +3217,20 @@ class MainWindow(QMainWindow):
             pass
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(last).parent)))
 
+    def apply_obs_scene_detection_pause(self, scene: str) -> None:
+        """Pause scoring while OBS shows a scene listed under Pause Detection."""
+        settings = self.settings.obs_websocket
+        paused_scenes = {name.casefold() for name in settings.pause_detection_scenes} if settings.enabled else set()
+        reason = f"OBS scene '{scene}'" if scene and scene.casefold() in paused_scenes else ""
+        if self.runtime.set_detection_paused(reason):
+            if reason:
+                self.append_console(f"Detection paused: {reason} is in the pause list.")
+            else:
+                self.append_console("Detection resumed: left the paused OBS scene.")
+
     def check_obs_scene_rebuild_automation(self) -> None:
         cached_scene = self.refresh_current_obs_scene()
+        self.apply_obs_scene_detection_pause(cached_scene)
         settings = self.settings.obs_websocket
         if (
             not settings.enabled

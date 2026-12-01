@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .settings import ObsWebSocketSettings
+from .settings import ObsWebSocketSettings, parse_scene_list
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class ObsFormValues:
     baseline_rebuild_cooldown_sec: int
     target_scene: str
     target_sources: tuple[str, ...]
+    pause_detection_scenes: tuple[str, ...] = ()
 
 
 def normalize_scene(scene_value: str) -> str:
@@ -62,6 +63,7 @@ def read_form_values(
     baseline_rebuild_cooldown_sec: int,
     scene_value: str,
     source_values: list[str] | tuple[str, ...],
+    pause_scenes_value: str = "",
 ) -> ObsFormValues:
     return ObsFormValues(
         enabled=bool(enabled),
@@ -79,6 +81,7 @@ def read_form_values(
         baseline_rebuild_cooldown_sec=int(baseline_rebuild_cooldown_sec),
         target_scene=normalize_scene(scene_value),
         target_sources=normalize_target_sources(source_values),
+        pause_detection_scenes=tuple(parse_scene_list(pause_scenes_value)),
     )
 
 
@@ -99,6 +102,7 @@ def apply_form_values_to_settings(values: ObsFormValues, settings: ObsWebSocketS
     settings.target_scene = values.target_scene
     settings.target_sources = list(values.target_sources)
     settings.target_source = settings.target_sources[0] if settings.target_sources else ""
+    settings.pause_detection_scenes = list(values.pause_detection_scenes)
 
 
 def is_form_dirty(saved: ObsWebSocketSettings, current: ObsFormValues) -> bool:
@@ -119,5 +123,6 @@ def is_form_dirty(saved: ObsWebSocketSettings, current: ObsFormValues) -> bool:
             current.baseline_rebuild_cooldown_sec != saved.baseline_rebuild_cooldown_sec,
             current.target_scene != saved.target_scene,
             current.target_sources != tuple(saved.target_sources),
+            current.pause_detection_scenes != tuple(saved.pause_detection_scenes),
         )
     )

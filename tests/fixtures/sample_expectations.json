@@ -1,0 +1,207 @@
+{
+  "2026-11-22 Santa Parade/Santa 01 165322Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 02 173048Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 03 173531Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 04 173832Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 05 174221Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 06 174519Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 07 174727Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 08 174916Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 09 180026Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 10 180810Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 11 181250Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 12 181429Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 13 184103Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 14 184257Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 15 194946Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 16 195803Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 17 200211Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 18 200316Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 1,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 19 200651Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 20 201145Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 21 223044Z [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 22 223636Z [viewer choppy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "2026-11-22 Santa Parade/Santa 23 190222Z [no alert control].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "2026-11-22 Santa Parade/Santa 24 205542Z [no alert control].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Offline Alerts/20261130_225200_alert_minor_first_finding-signal.wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Offline Alerts/20261130_232539_alert_minor_first_finding-signal (fish nets anime north).wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Offline Alerts/20261130_232741_alert_minor_ongoing_finding-signal (scary game).wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Offline Alerts/20261130_235716_alert_minor_first_finding-signal (same scary game).wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Sample 1 [glitchy].wav": {
+    "alert": "fast",
+    "counted": 3,
+    "label": "glitchy"
+  },
+  "Sample 10 Brb audio [no glitch].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Sample 2 [continuous glitchy].wav": {
+    "alert": "fast",
+    "counted": 10,
+    "label": "glitchy"
+  },
+  "Sample 3 - Phil and Peter [no glitch].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Sample 4 [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "Sample 5 [no glitch].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Sample 6 [no glitch].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "clean"
+  },
+  "Sample 7 [glitchy].wav": {
+    "alert": "none",
+    "counted": 2,
+    "label": "glitchy"
+  },
+  "Sample 8 AN2025Day3 Resting with Tai.wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "unlabeled"
+  },
+  "Sample 9 Subnautica [no glitch].wav": {
+    "alert": "none",
+    "counted": 1,
+    "label": "clean"
+  },
+  "live_sample1 [glitchy].wav": {
+    "alert": "fast",
+    "counted": 6,
+    "label": "glitchy"
+  },
+  "live_sample4 [glitchy].wav": {
+    "alert": "none",
+    "counted": 0,
+    "label": "glitchy"
+  },
+  "live_sample7 [glitchy].wav": {
+    "alert": "none",
+    "counted": 2,
+    "label": "glitchy"
+  }
+}

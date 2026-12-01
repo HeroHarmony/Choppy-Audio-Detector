@@ -28,10 +28,17 @@
   - Thresholds are on the Advanced tab (`enable_dropout_rate_alerts`, `dropout_burst_window_seconds`, `dropout_burst_min_count`, `enable_dropout_sustained_alerts`, `dropout_sustained_window_seconds`, `dropout_sustained_min_count`).
   - Playground shows where it would fire as purple dots on the timeline; reports add a `dropout_rate_alert=` line.
   - Live, a dropout is counted about 2.5-3.5 s after it happens (the finder needs audio on both sides of it).
+- WebSocket tab `Automation - Pause Detection`: list OBS scenes (comma-separated, any case) such as a BRB or offline scene. While OBS shows one, audio is not scored and no alerts are sent; detection resumes a moment after you switch away.
+- `tools/replay_samples.py` replays every WAV in `../samples` (or `$CHOPPY_SAMPLES_DIR`) like the Playground and checks it against `tests/fixtures/sample_expectations.json`: clean files may not gain detections, glitchy files may not lose detections or their alert. `tests/test_sample_corpus.py` runs it when the samples are present and skips otherwise. Use `--update` to accept new results.
 - Batch finalize lets you override auto-labeled expected outcomes (for example, to mark a tagged clip as a false positive).
 
 ### Fixed
 
+- False alerts from looping BRB/offline-scene media ("Offline Alerts" samples):
+  - A lone envelope dip shorter than 15 ms (`envelope_min_dip_ms`) is no longer an envelope break. A 7 ms splice blip in the loop scored 100%. Every real break in the samples has a dip of 31 ms or more.
+  - The compact silence-gap promotion now needs a gap that is cut, not faded: the 10 ms beside it must be at least 18% of baseline (`silence_gap_min_edge_ratio`). Natural pauses and loop points fade out.
+  - `modulation_burst_min_depth` and `modulation_mid_silence_min_depth` default to 0.90 (was 0.44). A voice reaction pulsing at ~21 Hz (depth 0.8) promoted to alerts; real glitch flutter in the samples measures 1.00. Saved settings still at 0.44 are moved to 0.90 once; other values are kept.
+  - On the sample set this removes the detections on all 4 Offline Alerts clips, Sample 10 and Sample 3, and every glitchy sample keeps the same detections and alerts.
 - Quiet game audio with a natural ~15-16 Hz pulse (Sample 9 Subnautica) no longer raises standard chat alerts: the mid-silence modulation promotion now ignores peaks below `modulation_mid_silence_min_freq_hz` (17 Hz, Advanced tab). Glitch flutter in the samples sits at 19-20 Hz on this path.
 - The micro-dropout finder now needs the drop to start within 45 ms, so slow fade-outs such as game sound design are not counted.
 - Micro-dropout times no longer drift by about 2 ms per second (5 ms frames are really 220 samples).

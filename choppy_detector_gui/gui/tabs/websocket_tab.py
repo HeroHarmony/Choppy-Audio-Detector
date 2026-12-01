@@ -175,6 +175,26 @@ def build_websocket_tab(window) -> None:
     baseline_relearn_form.addRow("Cooldown", window.obs_baseline_cooldown_sec)
     baseline_relearn_layout.addLayout(baseline_relearn_form)
 
+    pause_group = QGroupBox("Automation - Pause Detection")
+    pause_layout = QVBoxLayout(pause_group)
+    pause_desc = QLabel(
+        "While OBS shows one of these scenes (e.g. a BRB or offline scene with looping media), "
+        "audio is not scored and no alerts are sent. Separate several scenes with commas."
+    )
+    pause_desc.setWordWrap(True)
+    pause_desc.setStyleSheet("color: #bdbdbd;")
+    pause_layout.addWidget(pause_desc)
+    pause_form = QFormLayout()
+    pause_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    pause_form.setFormAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    window.obs_pause_scenes = QLineEdit()
+    window.obs_pause_scenes.setPlaceholderText("e.g. finding signal, BRB")
+    window.obs_pause_scenes.setToolTip(
+        "Scene names are matched without regard to case. Detection resumes a moment after you switch away."
+    )
+    pause_form.addRow("Pause on scenes", window.obs_pause_scenes)
+    pause_layout.addLayout(pause_form)
+
     actions_group = QGroupBox("Actions")
     actions_layout = QVBoxLayout(actions_group)
     window.obs_refresh_now_button = QPushButton("Refresh Targets Now")
@@ -193,6 +213,7 @@ def build_websocket_tab(window) -> None:
     layout.addWidget(connection_group)
     layout.addWidget(auto_refresh_group)
     layout.addWidget(baseline_relearn_group)
+    layout.addWidget(pause_group)
     layout.addWidget(actions_group)
     layout.addStretch(1)
     window.tabs.addTab(tab, "WebSocket")

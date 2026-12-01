@@ -515,6 +515,20 @@ class DetectorRuntime:
         self.stop(source=source)
         return self.start(source=source)
 
+    def set_detection_paused(self, reason: str = "") -> bool:
+        """Pause scoring (e.g. while OBS shows a BRB scene). True if the state changed."""
+        with self.lock:
+            detector = self.detector
+        if detector is None or not hasattr(detector, "set_detection_paused"):
+            return False
+        changed = bool(detector.set_detection_paused(reason))
+        if changed:
+            if reason:
+                self.file_logger.log("info", "detection.paused", reason=reason)
+            else:
+                self.file_logger.log("info", "detection.resumed")
+        return changed
+
     def rebuild_baseline(self, source: str = "gui", user: str | None = None) -> tuple[bool, str]:
         with self.lock:
             detector = self.detector

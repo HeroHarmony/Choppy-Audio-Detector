@@ -64,6 +64,8 @@ DEFAULT_ALERT_CONFIG = {
     "dropout_sustained_min_count": 45,
 }
 
+SETTINGS_VERSION = 2
+
 DEFAULT_THRESHOLDS = {
     "silence_ratio": 0.70,
     "amplitude_jump": 2.5,
@@ -129,7 +131,7 @@ DEFAULT_THRESHOLDS = {
     "subtle_sparse_guard_max_candidates": 4,
     "subtle_sparse_promotion_conf": 0.76,
     "modulation_mid_silence_min_strength": 6.0,
-    "modulation_mid_silence_min_depth": 0.44,
+    "modulation_mid_silence_min_depth": 0.90,
     "modulation_mid_silence_min_concentration": 0.20,
     "modulation_mid_silence_min_silence_ratio": 0.22,
     "modulation_mid_silence_max_silence_ratio": 0.55,
@@ -137,7 +139,7 @@ DEFAULT_THRESHOLDS = {
     "modulation_mid_silence_promotion_conf": 0.76,
     "modulation_mid_silence_min_freq_hz": 17.0,
     "modulation_burst_min_strength": 8.5,
-    "modulation_burst_min_depth": 0.44,
+    "modulation_burst_min_depth": 0.90,
     "modulation_burst_min_concentration": 0.20,
     "modulation_burst_max_silence_ratio": 0.35,
     "modulation_burst_max_gap_count": 1,
@@ -147,6 +149,8 @@ DEFAULT_THRESHOLDS = {
     "modulation_burst_guard_window_seconds": 20.0,
     "modulation_burst_guard_max_candidates": 10,
     "modulation_burst_promotion_conf": 0.76,
+    "envelope_min_dip_ms": 15.0,
+    "silence_gap_min_edge_ratio": 0.18,
 }
 
 
@@ -252,6 +256,8 @@ class ObsWebSocketSettings:
     baseline_rebuild_min_dwell_sec: int = 5
     baseline_rebuild_delay_sec: int = 2
     baseline_rebuild_cooldown_sec: int = 120
+    # Scene names (case-insensitive) during which detection is paused, e.g. a BRB scene.
+    pause_detection_scenes: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "ObsWebSocketSettings":
@@ -280,6 +286,11 @@ class ObsWebSocketSettings:
             baseline_rebuild_min_dwell_sec=int(data.get("baseline_rebuild_min_dwell_sec") or 5),
             baseline_rebuild_delay_sec=int(data.get("baseline_rebuild_delay_sec") or 2),
             baseline_rebuild_cooldown_sec=int(data.get("baseline_rebuild_cooldown_sec") or 120),
+            pause_detection_scenes=[
+                str(value).strip()
+                for value in (data.get("pause_detection_scenes") or [])
+                if str(value).strip()
+            ],
         )
 
 
@@ -304,6 +315,7 @@ class AppSettings:
     save_clip_on_alert: bool = False
     max_alert_clips: int = 200
     playground_last_dir: str = ""
+    settings_version: int = SETTINGS_VERSION
     advanced_alert_config: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_ALERT_CONFIG))
     advanced_thresholds: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_THRESHOLDS))
     detection_methods: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_APPROACHES))
@@ -372,6 +384,7 @@ class AppSettings:
             int(self.obs_websocket.baseline_rebuild_cooldown_sec or 120),
         )
         self.obs_websocket.baseline_rebuild_scene = str(self.obs_websocket.baseline_rebuild_scene or "").strip()
+        self.obs_websocket.pause_detection_scenes = parse_scene_list(self.obs_websocket.pause_detection_scenes)
         self.chat_commands.rebuild_command = (
             str(self.chat_commands.rebuild_command or ChatCommandSettings.rebuild_command).strip()
             or ChatCommandSettings.rebuild_command
@@ -407,6 +420,7 @@ class AppSettings:
     def from_dict(cls, data: dict[str, Any] | None) -> "AppSettings":
         if not isinstance(data, dict):
             return cls().normalize()
+        data = _migrate_settings(data)
         selected = data.get("selected_device_id")
         try:
             selected_device_id = None if selected is None else int(selected)
@@ -430,6 +444,7 @@ class AppSettings:
             save_clip_on_alert=bool(data.get("save_clip_on_alert", False)),
             max_alert_clips=int(data.get("max_alert_clips") or 200),
             playground_last_dir=str(data.get("playground_last_dir") or "").strip(),
+            settings_version=int(data.get("settings_version") or SETTINGS_VERSION),
             advanced_alert_config=dict(data.get("advanced_alert_config") or DEFAULT_ALERT_CONFIG),
             advanced_thresholds=dict(data.get("advanced_thresholds") or DEFAULT_THRESHOLDS),
             detection_methods=dict(data.get("detection_methods") or DEFAULT_APPROACHES),
@@ -438,6 +453,38 @@ class AppSettings:
             alert_templates=AlertTemplates.from_dict(data.get("alert_templates")),
             obs_websocket=ObsWebSocketSettings.from_dict(data.get("obs_websocket")),
         ).normalize()
+
+
+def parse_scene_list(value: Any) -> list[str]:
+    """Accept a list or a comma-separated string; drop blanks and duplicates."""
+    items = value.split(",") if isinstance(value, str) else list(value or [])
+    scenes: list[str] = []
+    for item in items:
+        scene = str(item or "").strip()
+        if scene and scene.casefold() not in {s.casefold() for s in scenes}:
+            scenes.append(scene)
+    return scenes
+
+
+def _migrate_settings(data: dict[str, Any]) -> dict[str, Any]:
+    """One-time upgrades of saved settings written by older versions."""
+    data = dict(data)
+    version = int(data.get("settings_version") or 1)
+    if version < 2:
+        # 0.44 let voice/game flutter promote to alerts; 0.90 keeps every
+        # glitchy sample and drops the BRB-loop false alerts. Only values still
+        # at the old default are moved, so deliberate changes are kept.
+        thresholds = dict(data.get("advanced_thresholds") or {})
+        for key in ("modulation_burst_min_depth", "modulation_mid_silence_min_depth"):
+            try:
+                if abs(float(thresholds.get(key, 0.44)) - 0.44) < 1e-9:
+                    thresholds[key] = 0.90
+            except (TypeError, ValueError):
+                thresholds[key] = 0.90
+        if data.get("advanced_thresholds"):
+            data["advanced_thresholds"] = thresholds
+    data["settings_version"] = SETTINGS_VERSION
+    return data
 
 
 def _merge_numeric_dict(defaults: dict[str, Any], provided: dict[str, Any]) -> dict[str, Any]:

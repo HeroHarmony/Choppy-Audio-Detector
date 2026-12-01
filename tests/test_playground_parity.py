@@ -109,8 +109,11 @@ class PlaygroundReplayTests(unittest.TestCase):
         for sample_rate in (44100, 48000):
             with self.subTest(sample_rate=sample_rate):
                 time = np.arange(sample_rate * 5) / sample_rate
+                # 25 Hz on/off gating, like real packet-loss flutter (depth ~1).
+                # Smooth tremolo measures below the 0.90 modulation depth
+                # defaults and no longer promotes.
                 samples = (0.12 * np.sin(2 * np.pi * 440 * time)
-                           * (0.55 + 0.45 * np.sin(2 * np.pi * 25 * time)))
+                           * (np.sin(2 * np.pi * 25 * time) > 0))
                 loaded = wav(samples, sample_rate)
                 settings = settings_for_test()
                 baseline = {"baseline": {"rms": 0.1, "established": 1}}

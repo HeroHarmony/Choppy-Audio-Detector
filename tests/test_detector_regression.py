@@ -82,8 +82,19 @@ def samples(kind: str, sample_rate: int, seconds: float) -> np.ndarray:
     return np.asarray(result, dtype=np.float32)
 
 
+# Tuning changes made after the reference commit. The reference checks that
+# optimizations did not change decisions, so these keep their reference values
+# here; tests/test_sample_corpus.py covers the tuning on real recordings.
+REFERENCE_THRESHOLDS = {
+    "modulation_burst_min_depth": 0.44,
+    "modulation_mid_silence_min_depth": 0.44,
+}
+
+
 def make_detector(module, clock=None, alert_config=None):
     kwargs = {"enable_twitch": False}
+    if "thresholds" in inspect.signature(module.BalancedChoppyDetector).parameters:
+        kwargs["thresholds"] = {**module.THRESHOLDS, **REFERENCE_THRESHOLDS}
     parameters = inspect.signature(module.BalancedChoppyDetector).parameters
     if "clock" in parameters:
         kwargs["clock"] = clock

@@ -220,7 +220,7 @@ THRESHOLDS = {
     'subtle_sparse_guard_max_candidates': 4,  # Max subtle sparse candidates allowed in guard horizon
     'subtle_sparse_promotion_conf': 0.76,  # Promoted confidence for subtle sparse pattern
     'modulation_mid_silence_min_strength': 6.0,  # Minimum modulation strength for mid-silence modulation promotion
-    'modulation_mid_silence_min_depth': 0.44,  # Minimum modulation depth for mid-silence modulation promotion
+    'modulation_mid_silence_min_depth': 0.90,  # Minimum modulation depth for mid-silence modulation promotion
     'modulation_mid_silence_min_concentration': 0.20,  # Minimum modulation concentration for mid-silence modulation promotion
     'modulation_mid_silence_min_silence_ratio': 0.22,  # Minimum silence ratio required for mid-silence modulation promotion
     'modulation_mid_silence_max_silence_ratio': 0.55,  # Maximum silence ratio allowed for mid-silence modulation promotion
@@ -228,7 +228,7 @@ THRESHOLDS = {
     'modulation_mid_silence_promotion_conf': 0.76,  # Promoted confidence for mid-silence modulation pattern
     'modulation_mid_silence_min_freq_hz': 17.0,  # Ignore band-edge (15-17 Hz) peaks for mid-silence promotion
     'modulation_burst_min_strength': 8.5,  # Minimum modulation strength for repeated modulation-burst promotion
-    'modulation_burst_min_depth': 0.44,  # Minimum modulation depth for repeated modulation-burst promotion
+    'modulation_burst_min_depth': 0.90,  # Minimum modulation depth for repeated modulation-burst promotion
     'modulation_burst_min_concentration': 0.20,  # Minimum modulation concentration for repeated modulation-burst promotion
     'modulation_burst_max_silence_ratio': 0.35,  # Max silence ratio for repeated modulation-burst candidates
     'modulation_burst_max_gap_count': 1,  # Max silence-gap count for repeated modulation-burst candidates
@@ -238,6 +238,8 @@ THRESHOLDS = {
     'modulation_burst_guard_window_seconds': 20.0,  # Guard horizon for modulation-burst candidate volume
     'modulation_burst_guard_max_candidates': 10,  # Max modulation-burst candidates allowed in guard horizon
     'modulation_burst_promotion_conf': 0.76,  # Promoted confidence for modulation-burst pattern
+    'envelope_min_dip_ms': 15.0,  # A lone envelope dip shorter than this is ignored (inaudible blip)
+    'silence_gap_min_edge_ratio': 0.18,  # Long-gap promotion needs a cut edge at >= this fraction of baseline
 }
 
 def list_audio_devices():
@@ -430,6 +432,9 @@ class BalancedChoppyDetector:
             self.alert_config.get('stream_start_warmup_ignore_seconds', STREAM_START_WARMUP_IGNORE_SECONDS)
         )
         self.stream_warmup_until = 0.0
+        # Set from outside (e.g. the GUI while OBS shows a BRB scene). While
+        # set, nothing is scored, so no detections or alerts can accumulate.
+        self.detection_paused_reason = ""
         self.alert_queue = Queue(maxsize=32)
         self.alert_sender_thread = None
         self.twitch_connection_thread = None
@@ -979,7 +984,24 @@ class BalancedChoppyDetector:
         
         max_discontinuity = max(discontinuities, default=0.0)
         choppy = len(discontinuities) > 0
-        
+
+        if choppy:
+            # A single sub-15 ms blip (e.g. a looping media file's splice point)
+            # is inaudible; real dropout bursts contain a longer dip or several.
+            low = envelope < baseline_rms * 0.05
+            edges = np.diff(np.concatenate(([0], low.astype(np.int8), [0])))
+            starts = np.where(edges == 1)[0]
+            ends = np.where(edges == -1)[0]
+            hop = window_size // 4
+            interior = [
+                ((end - start) * hop + window_size - hop) / self.sample_rate * 1000.0
+                for start, end in zip(starts, ends)
+                if start > 0 and end < len(envelope)
+            ]
+            min_dip_ms = float(self.thresholds.get('envelope_min_dip_ms', 15.0))
+            if len(interior) < 2 and max(interior, default=0.0) < min_dip_ms:
+                choppy = False
+
         return choppy, max_discontinuity
 
     def amplitude_modulation_detector(self, audio):
@@ -1608,6 +1630,44 @@ class BalancedChoppyDetector:
         self._recent_modulation_hits = deque(maxlen=64)
         self._subtle_modulation_hits = deque(maxlen=96)
 
+    def set_detection_paused(self, reason=""):
+        """Pause or resume scoring. Returns True when the state changed."""
+        reason = str(reason or "").strip()
+        with self.lock:
+            was_paused = bool(self.detection_paused_reason)
+            self.detection_paused_reason = reason
+            if was_paused and not reason:
+                # Skip the scene-switch transient and start promotion state fresh.
+                self.stream_warmup_until = self._clock() + self.stream_warmup_ignore_seconds
+                self._reset_window_state()
+        return was_paused != bool(reason)
+
+    def _long_gap_has_hard_edge(self, audio, min_gap_ms):
+        """True when a long gap starts or ends with a cut, not a fade.
+
+        Streaming dropouts cut audio from normal level to silence within a few
+        ms. Natural pauses and media loops fade below the silence threshold, so
+        the 10 ms just outside the gap is already far below the baseline.
+        """
+        ratio = float(self.thresholds.get('silence_gap_min_edge_ratio', 0.18))
+        if ratio <= 0:
+            return True
+        baseline_rms = self.get_baseline_rms()
+        threshold = max(0.002, baseline_rms * 0.03)
+        edge = max(1, int(self.sample_rate * 0.010))
+        min_samples = int(self.sample_rate * float(min_gap_ms) / 1000.0)
+        silent = np.abs(audio) < threshold
+        diff = np.diff(np.concatenate(([0], silent.astype(np.int8), [0])))
+        for start, end in zip(np.where(diff == 1)[0], np.where(diff == -1)[0]):
+            if end - start < min_samples:
+                continue
+            for lo, hi in ((start - edge, start), (end, end + edge)):
+                if lo < 0 or hi > len(audio):
+                    continue
+                if np.sqrt(np.mean(audio[lo:hi] ** 2)) >= baseline_rms * ratio:
+                    return True
+        return False
+
     def process_audio_window(self, audio, current_time):
         """Run the shared stateful decision path on one window and timestamp.
 
@@ -1868,6 +1928,7 @@ class BalancedChoppyDetector:
         compact_silence_cluster_base_candidate = (
             current_window_ms < 1600
             and silence_choppy
+            and self._long_gap_has_hard_edge(audio, compact_silence_cluster_min_gap_ms)
             and not envelope_hit
             and compact_silence_cluster_min_conf <= confidence < compact_silence_cluster_max_conf
             and compact_silence_cluster_min_silence_ratio <= silence_ratio <= compact_silence_cluster_max_silence_ratio
@@ -1942,7 +2003,7 @@ class BalancedChoppyDetector:
             self.thresholds.get('modulation_mid_silence_min_strength', 6.0)
         )
         modulation_mid_silence_min_depth = float(
-            self.thresholds.get('modulation_mid_silence_min_depth', 0.44)
+            self.thresholds.get('modulation_mid_silence_min_depth', 0.90)
         )
         modulation_mid_silence_min_concentration = float(
             self.thresholds.get('modulation_mid_silence_min_concentration', 0.20)
@@ -1985,7 +2046,7 @@ class BalancedChoppyDetector:
             self.thresholds.get('modulation_burst_min_strength', 8.5)
         )
         modulation_burst_min_depth = float(
-            self.thresholds.get('modulation_burst_min_depth', 0.44)
+            self.thresholds.get('modulation_burst_min_depth', 0.90)
         )
         modulation_burst_min_concentration = float(
             self.thresholds.get('modulation_burst_min_concentration', 0.20)
@@ -2623,6 +2684,9 @@ class BalancedChoppyDetector:
                     continue
                 if current_time < self.stream_warmup_until:
                     # Ignore startup/reopen transients for a short period.
+                    self._reset_dropout_finder()
+                    continue
+                if self.detection_paused_reason:
                     self._reset_dropout_finder()
                     continue
 

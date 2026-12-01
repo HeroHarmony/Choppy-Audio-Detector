@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -298,6 +299,10 @@ class AppSettings:
     preview_meter_fps: int = 20
     dark_mode_enabled: bool = True
     enable_clip_capture_buffer: bool = False
+    # Auto-save the recent audio each time an alert fires, whether or not
+    # Twitch posting is on or OBS is streaming.
+    save_clip_on_alert: bool = False
+    max_alert_clips: int = 200
     playground_last_dir: str = ""
     advanced_alert_config: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_ALERT_CONFIG))
     advanced_thresholds: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_THRESHOLDS))
@@ -324,6 +329,8 @@ class AppSettings:
         self.preview_meter_fps = min(60, max(5, int(self.preview_meter_fps or 20)))
         self.dark_mode_enabled = bool(self.dark_mode_enabled)
         self.enable_clip_capture_buffer = bool(self.enable_clip_capture_buffer)
+        self.save_clip_on_alert = bool(self.save_clip_on_alert)
+        self.max_alert_clips = min(5000, max(10, int(self.max_alert_clips or 200)))
         self.playground_last_dir = str(self.playground_last_dir or "").strip()
         self.advanced_alert_config = _merge_numeric_dict(DEFAULT_ALERT_CONFIG, self.advanced_alert_config)
         self.advanced_thresholds = _merge_numeric_dict(DEFAULT_THRESHOLDS, self.advanced_thresholds)
@@ -420,6 +427,8 @@ class AppSettings:
             preview_meter_fps=int(data.get("preview_meter_fps") or 20),
             dark_mode_enabled=bool(data.get("dark_mode_enabled", True)),
             enable_clip_capture_buffer=bool(data.get("enable_clip_capture_buffer", False)),
+            save_clip_on_alert=bool(data.get("save_clip_on_alert", False)),
+            max_alert_clips=int(data.get("max_alert_clips") or 200),
             playground_last_dir=str(data.get("playground_last_dir") or "").strip(),
             advanced_alert_config=dict(data.get("advanced_alert_config") or DEFAULT_ALERT_CONFIG),
             advanced_thresholds=dict(data.get("advanced_thresholds") or DEFAULT_THRESHOLDS),
@@ -467,6 +476,27 @@ def default_settings_path() -> Path:
 
 def default_log_directory() -> Path:
     return default_settings_path().parent / "Log"
+
+
+def app_base_directory() -> Path:
+    """Folder the app lives in: next to the exe when frozen, the project folder from source."""
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        # macOS bundles run from Foo.app/Contents/MacOS; use the folder holding Foo.app.
+        for parent in (exe_dir, *exe_dir.parents):
+            if parent.suffix.lower() == ".app":
+                return parent.parent
+        return exe_dir
+    return Path(__file__).resolve().parent.parent
+
+
+def default_clip_directory() -> Path:
+    """Root "clips" folder next to the app, shared by manual and alert clips."""
+    return app_base_directory() / "clips"
+
+
+MANUAL_CLIP_SUBDIR = "manual"
+ALERT_CLIP_SUBDIR = "alerts"
 
 
 def load_settings(path: Path | None = None) -> AppSettings:

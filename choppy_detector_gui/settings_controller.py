@@ -32,6 +32,8 @@ def apply_settings_to_controls(window) -> None:
     window.preview_meter_fps.setValue(window.settings.preview_meter_fps)
     window.dark_mode_enabled.setChecked(window.settings.dark_mode_enabled)
     window.enable_clip_capture_buffer.setChecked(window.settings.enable_clip_capture_buffer)
+    window.save_clip_on_alert.setChecked(window.settings.save_clip_on_alert)
+    window.max_alert_clips.setValue(window.settings.max_alert_clips)
     window.obs_auto_connect_on_launch.setChecked(window.settings.obs_websocket.auto_connect_on_launch)
     window.obs_auto_connect_retry_enabled.setChecked(window.settings.obs_websocket.auto_connect_retry_enabled)
     window.log_directory.setText(window.settings.log_settings.log_directory)
@@ -65,6 +67,8 @@ def collect_settings_from_controls(window) -> None:
     window.settings.preview_meter_fps = window.preview_meter_fps.value()
     window.settings.dark_mode_enabled = window.dark_mode_enabled.isChecked()
     window.settings.enable_clip_capture_buffer = window.enable_clip_capture_buffer.isChecked()
+    window.settings.save_clip_on_alert = window.save_clip_on_alert.isChecked()
+    window.settings.max_alert_clips = window.max_alert_clips.value()
     window.settings.obs_websocket.auto_connect_on_launch = window.obs_auto_connect_on_launch.isChecked()
     window.settings.obs_websocket.auto_connect_retry_enabled = window.obs_auto_connect_retry_enabled.isChecked()
     window.settings.log_settings.log_directory = window.log_directory.text().strip()
@@ -101,6 +105,8 @@ def settings_dirty(window) -> bool:
             window.preview_meter_fps.value() != window.settings.preview_meter_fps,
             window.dark_mode_enabled.isChecked() != window.settings.dark_mode_enabled,
             window.enable_clip_capture_buffer.isChecked() != window.settings.enable_clip_capture_buffer,
+            window.save_clip_on_alert.isChecked() != window.settings.save_clip_on_alert,
+            window.max_alert_clips.value() != window.settings.max_alert_clips,
             window.obs_auto_connect_on_launch.isChecked() != window.settings.obs_websocket.auto_connect_on_launch,
             window.obs_auto_connect_retry_enabled.isChecked() != window.settings.obs_websocket.auto_connect_retry_enabled,
             window.log_directory.text().strip() != window.settings.log_settings.log_directory,

@@ -67,12 +67,16 @@ def build_main_tab(window) -> None:
     window.rebuild_baseline_button.clicked.connect(window.relearn_baseline)
     window.refresh_button = QPushButton("Refresh Devices")
     window.refresh_button.clicked.connect(window.refresh_devices)
+    window.show_last_clip_button = QPushButton("Show Last Clip")
+    window.show_last_clip_button.setToolTip("Reveal the most recent saved clip (opens the Clips folder if there is none yet).")
+    window.show_last_clip_button.clicked.connect(window.show_last_clip)
     for button in (
         window.start_button,
         window.stop_button,
         window.restart_button,
         window.rebuild_baseline_button,
         window.refresh_button,
+        window.show_last_clip_button,
     ):
         button_row.addWidget(button)
     layout.addLayout(button_row)

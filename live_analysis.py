@@ -2359,6 +2359,19 @@ class BalancedChoppyDetector:
                     f">= {self.alert_config['fast_alert_min_confidence']}%)"
                 )
             is_first_alert = not self.current_episode_started
+            # Fired whether or not chat posting is on, so local features
+            # (like saving an alert clip) work when nothing is streaming.
+            self.emit_event(
+                "alert.triggered",
+                path=alert_path,
+                detection_count=detection_count,
+                time_span_minutes=time_span,
+                is_first_alert=is_first_alert,
+                severity=severity_for_detection_count(int(detection_count)).strip("[]").lower(),
+                confidence=round(confidence * 100, 1),
+                reasons=reasons,
+                methods=active_methods,
+            )
             if self.queue_twitch_alert(detection_count, time_span, is_first_alert):
                 self.last_alert_time = current_time
                 self.current_episode_started = True
@@ -2454,6 +2467,15 @@ class BalancedChoppyDetector:
             severity=trigger.severity,
         )
         is_first_alert = not self.current_episode_started
+        self.emit_event(
+            "alert.triggered",
+            path=trigger.path,
+            detection_count=trigger.count,
+            time_span_minutes=trigger.window_seconds / 60.0,
+            is_first_alert=is_first_alert,
+            severity=trigger.severity,
+            per_minute=round(per_minute, 1),
+        )
         if self.queue_twitch_alert(
             trigger.count,
             trigger.window_seconds / 60.0,

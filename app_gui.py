@@ -10,14 +10,15 @@ import numbers
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timedelta
 
 try:
-    from PySide6.QtCore import QObject, QSize, QTimer, Signal, Qt
-    from PySide6.QtGui import QColor, QPixmap
+    from PySide6.QtCore import QObject, QSize, QTimer, Signal, Qt, QUrl
+    from PySide6.QtGui import QColor, QDesktopServices, QPixmap
     from PySide6.QtWidgets import (
         QAbstractItemView,
         QApplication,
@@ -282,6 +283,10 @@ class MainWindow(QMainWindow):
             queue_obs_refresh_request=self.queue_obs_refresh_request,
         )
         self.obs_service = ObsWebSocketService()
+        # Program scene cached on the GUI thread once a second; alert clips read
+        # it from the detector thread. Also the hook for future per-scene rules.
+        self._current_obs_scene = ""
+        self.runtime.obs_scene_provider = lambda: self._current_obs_scene
         self._loading_devices = False
         self._last_audio_level_seen_at: datetime | None = None
         self._monitoring_started_at: datetime | None = None
@@ -3169,7 +3174,49 @@ class MainWindow(QMainWindow):
             f"(exited '{from_scene}' -> '{to_scene}')."
         )
 
+    def refresh_current_obs_scene(self) -> str:
+        """Cache OBS's program scene while monitoring, when something needs it."""
+        settings = self.settings.obs_websocket
+        wanted = bool(self.settings.save_clip_on_alert) or bool(
+            settings.enabled and settings.baseline_rebuild_on_scene_exit_enabled
+        )
+        if not wanted or not self.obs_service.is_connected or not self.runtime.is_running:
+            self._current_obs_scene = ""
+            return ""
+        self._current_obs_scene = self.obs_service.current_program_scene().strip()
+        return self._current_obs_scene
+
+    def open_clips_folder(self) -> None:
+        clip_dir = self.runtime.clip_directory()
+        try:
+            clip_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Clips folder", f"Could not create {clip_dir}: {exc}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(clip_dir)))
+
+    def show_last_clip(self) -> None:
+        last = self.runtime.last_clip_path
+        if last is None or not Path(last).exists():
+            clip_dir = self.runtime.clip_directory()
+            wavs = sorted(clip_dir.rglob("*.wav"), key=lambda path: path.stat().st_mtime) if clip_dir.exists() else []
+            last = wavs[-1] if wavs else None
+        if last is None:
+            self.open_clips_folder()
+            return
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(last)])
+                return
+            if os.name == "nt":
+                subprocess.Popen(["explorer", f"/select,{last}"])
+                return
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(last).parent)))
+
     def check_obs_scene_rebuild_automation(self) -> None:
+        cached_scene = self.refresh_current_obs_scene()
         settings = self.settings.obs_websocket
         if (
             not settings.enabled
@@ -3181,7 +3228,7 @@ class MainWindow(QMainWindow):
             return
 
         now = time.monotonic()
-        current_scene = self.obs_service.current_program_scene().strip()
+        current_scene = cached_scene
         if not current_scene:
             return
 
@@ -3631,11 +3678,23 @@ class MainWindow(QMainWindow):
             return f"Baseline relearn aborted ({source}, user={user}, reason={reason})."
         if event_type == "baseline.rebuild_failed":
             return f"Baseline relearn failed: {data.get('error')}"
+        if event_type == "alert.triggered":
+            kind = "first" if data.get("is_first_alert") else "ongoing"
+            return f"Alert fired: {data.get('severity') or 'alert'} ({kind}, {data.get('path')})"
         if event_type == "clip.captured":
-            user = str(data.get("user") or "unknown")
             seconds = data.get("seconds")
+            if data.get("source") == "alert":
+                scene = str(data.get("obs_scene") or "").strip()
+                scene_text = f", scene '{scene}'" if scene else ""
+                return (
+                    f"Alert clip saved ({data.get('severity') or 'alert'}{scene_text}, {seconds}s): "
+                    f"{data.get('wav_path')}  [Show Last Clip to open]"
+                )
+            user = str(data.get("user") or "unknown")
             return f"Clip captured by {user}: {data.get('wav_path')} ({seconds}s)"
         if event_type == "clip.capture_failed":
+            if data.get("source") == "alert":
+                return f"Alert clip not saved: {data.get('error') or data.get('reason')}"
             user = str(data.get("user") or "unknown")
             return f"Clip capture failed for {user}: {data.get('error') or data.get('reason')}"
         if event_type == "audio.callback_started":

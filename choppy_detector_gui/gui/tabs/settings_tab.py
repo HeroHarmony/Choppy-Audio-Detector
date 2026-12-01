@@ -101,6 +101,37 @@ def build_settings_tab(window) -> None:
     window.dark_mode_enabled = QCheckBox("Dark mode")
     general_form.addRow(window.dark_mode_enabled)
 
+    # --- Alert clips -----------------------------------------------------------------
+    clips_group = QGroupBox("Alert Clips")
+    clips_group.setStyleSheet(group_title_style)
+    clips_layout = QVBoxLayout(clips_group)
+    clips_layout.setSpacing(8)
+    window.save_clip_on_alert = QCheckBox("Save an audio clip every time an alert fires")
+    clips_layout.addWidget(window.save_clip_on_alert)
+    clips_hint = QLabel(
+        "Saves the last 30 s of what the app heard, plus the OBS scene if connected. "
+        "Works whether or not OBS is streaming and whether or not the alert posts to chat. "
+        "Keeps the newest clips and removes the oldest past the limit."
+    )
+    clips_hint.setWordWrap(True)
+    clips_hint.setStyleSheet("color: #bdbdbd;")
+    clips_layout.addWidget(clips_hint)
+    clips_limit_row = QHBoxLayout()
+    clips_limit_row.addWidget(QLabel("Keep at most"))
+    window.max_alert_clips = QSpinBox()
+    window.max_alert_clips.setRange(10, 5000)
+    window.max_alert_clips.setSingleStep(10)
+    window.max_alert_clips.setSuffix(" clips")
+    clips_limit_row.addWidget(window.max_alert_clips)
+    clips_limit_row.addStretch(1)
+    clips_layout.addLayout(clips_limit_row)
+    clips_buttons = QHBoxLayout()
+    window.open_clips_folder_button = QPushButton("Open Clips Folder")
+    window.open_clips_folder_button.clicked.connect(window.open_clips_folder)
+    clips_buttons.addWidget(window.open_clips_folder_button)
+    clips_buttons.addStretch(1)
+    clips_layout.addLayout(clips_buttons)
+
     twitch_group = QGroupBox("Twitch Connection")
     twitch_group.setStyleSheet(group_title_style)
     twitch_layout = QVBoxLayout(twitch_group)
@@ -201,6 +232,7 @@ def build_settings_tab(window) -> None:
 
     left_col = QVBoxLayout()
     left_col.addWidget(alerts_group)
+    left_col.addWidget(clips_group)
     left_col.addWidget(general_group)
     left_col.addStretch(1)
 

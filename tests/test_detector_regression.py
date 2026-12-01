@@ -196,6 +196,10 @@ def replay(name: str, source: str | None = None):
     analyzed_at = []
 
     def event_callback(event_type, **payload):
+        if event_type == "alert.triggered":
+            # Informational event added after the reference was recorded
+            # (drives alert clips); the decisions it reports are checked via queued.
+            return
         events.append({"at": round(clock.time() - clock.origin, 6), "type": event_type, "payload": plain(payload)})
 
     def queue_alert(count, span, first):

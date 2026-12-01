@@ -19,7 +19,14 @@ import numpy as np
 
 from .audio_devices import AudioDeviceInfo, device_label_for_portaudio_index, list_audio_devices
 from .file_logging import AppFileLogger
-from .settings import AppSettings, DEFAULT_ALERT_CONFIG, save_settings
+from .settings import (
+    ALERT_CLIP_SUBDIR,
+    MANUAL_CLIP_SUBDIR,
+    AppSettings,
+    DEFAULT_ALERT_CONFIG,
+    default_clip_directory,
+    save_settings,
+)
 
 
 RuntimeEventHandler = Callable[[str, dict[str, Any]], None]
@@ -45,6 +52,11 @@ class DetectorRuntime:
         self._last_clip_result = ""
         self._last_clip_result_at = 0.0
         self._pending_baseline_rebuild: dict[str, object] | None = None
+        self._last_alert_clip_at = 0.0
+        self.last_clip_path: Path | None = None
+        # Optional hook the GUI sets so clips can record the OBS scene that was
+        # live when the alert fired. Must be cheap and thread-safe (cached value).
+        self.obs_scene_provider: Callable[[], str] | None = None
 
     @property
     def is_running(self) -> bool:
@@ -54,6 +66,9 @@ class DetectorRuntime:
     def emit(self, event_type: str, **payload: Any) -> None:
         if self.event_handler:
             self.event_handler(event_type, payload)
+
+        if event_type == "alert.triggered":
+            self._maybe_save_alert_clip(payload)
 
         if event_type == "baseline.established":
             with self.lock:
@@ -126,7 +141,7 @@ class DetectorRuntime:
                 twitch_channel=self.settings.twitch_channel,
                 twitch_bot_username=self.settings.twitch_bot_username,
                 twitch_oauth_token=self.settings.twitch_oauth_token,
-                clip_capture_enabled=self.settings.enable_clip_capture_buffer,
+                clip_capture_enabled=self.clip_buffer_needed(),
                 event_callback=self.emit,
                 alert_templates=self.settings.alert_templates,
                 file_logger=self.file_logger,
@@ -155,23 +170,95 @@ class DetectorRuntime:
             )
             return True
 
-    def set_clip_capture_enabled(self, enabled: bool) -> None:
+    def clip_buffer_needed(self) -> bool:
+        """The rolling clip buffer feeds both the chat command and alert clips."""
+        return bool(self.settings.enable_clip_capture_buffer or self.settings.save_clip_on_alert)
+
+    def _sync_detector_clip_buffer(self) -> None:
         with self.lock:
             detector = self.detector
-            self.settings.enable_clip_capture_buffer = bool(enabled)
+            needed = self.clip_buffer_needed()
         if detector is not None:
             setter = getattr(detector, "set_clip_capture_enabled", None)
             if callable(setter):
-                setter(bool(enabled))
+                setter(needed)
 
-    def capture_clip(self, source: str = "twitch", user: str | None = None) -> tuple[bool, str]:
+    def set_clip_capture_enabled(self, enabled: bool) -> None:
+        with self.lock:
+            self.settings.enable_clip_capture_buffer = bool(enabled)
+        self._sync_detector_clip_buffer()
+
+    def set_save_clip_on_alert(self, enabled: bool) -> None:
+        with self.lock:
+            self.settings.save_clip_on_alert = bool(enabled)
+        self._sync_detector_clip_buffer()
+
+    def clip_directory(self) -> Path:
+        """Root clips folder; manual and alert clips live in subfolders of it."""
+        return default_clip_directory()
+
+    def clip_subdirectory(self, is_alert: bool) -> Path:
+        return self.clip_directory() / (ALERT_CLIP_SUBDIR if is_alert else MANUAL_CLIP_SUBDIR)
+
+    def _current_obs_scene(self) -> str:
+        provider = self.obs_scene_provider
+        if not callable(provider):
+            return ""
+        try:
+            return str(provider() or "").strip()
+        except Exception:
+            return ""
+
+    def _maybe_save_alert_clip(self, alert: dict[str, Any]) -> None:
+        """Save the recent audio when an alert fires, off the detector thread."""
+        with self.lock:
+            if not self.settings.save_clip_on_alert:
+                return
+            now = time.time()
+            # With chat posting off the detector re-alerts on every detection,
+            # so space alert clips by the chat-alert cooldown.
+            min_gap = max(10.0, float(self.settings.alert_cooldown_ms) / 1000.0)
+            if self._last_alert_clip_at > 0 and now - self._last_alert_clip_at < min_gap:
+                return
+            self._last_alert_clip_at = now
+        scene = self._current_obs_scene()
+        trigger = dict(alert)
+        trigger["obs_scene"] = scene
+        threading.Thread(
+            target=self.capture_clip,
+            kwargs={"source": "alert", "user": None, "trigger": trigger},
+            name="choppy-alert-clip",
+            daemon=True,
+        ).start()
+
+    def _prune_alert_clips(self, clip_dir: Path) -> None:
+        keep = max(10, int(self.settings.max_alert_clips or 200))
+        try:
+            wavs = sorted(clip_dir.glob("*_alert_*.wav"), key=lambda path: path.stat().st_mtime)
+        except OSError:
+            return
+        for wav in wavs[:-keep] if len(wavs) > keep else []:
+            for path in (wav, wav.with_suffix(".meta.json")):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+    def capture_clip(
+        self,
+        source: str = "twitch",
+        user: str | None = None,
+        trigger: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        is_alert = source == "alert"
         with self.lock:
             detector = self.detector
             running = bool(detector and getattr(detector, "running", False))
-            enabled = bool(self.settings.enable_clip_capture_buffer)
+            if is_alert:
+                enabled = bool(self.settings.save_clip_on_alert)
+            else:
+                enabled = bool(self.settings.enable_clip_capture_buffer)
             now = time.time()
             elapsed = now - self._last_clip_capture_at
-            min_interval = max(0.0, float(self.clip_min_interval_seconds))
+            min_interval = 0.0 if is_alert else max(0.0, float(self.clip_min_interval_seconds))
 
         if not enabled:
             message = "Clip capture is switched off in Settings."
@@ -293,13 +380,23 @@ class DetectorRuntime:
         try:
             sample_rate = int(clip_payload.get("sample_rate") or 44100)
             timestamp = datetime.now(timezone.utc)
-            stamp = timestamp.strftime("%Y%m%d_%H%M%S")
-            slug = _sanitize_clip_slug(user or "unknown")
-            clip_dir = Path.cwd() / "Clips"
+            # Local time in the file name so it lines up with the stream/VOD clock.
+            stamp = timestamp.astimezone().strftime("%Y%m%d_%H%M%S")
+            trigger_info = dict(trigger or {})
+            obs_scene = str(trigger_info.get("obs_scene") or "").strip()
+            if is_alert:
+                severity = _sanitize_clip_slug(str(trigger_info.get("severity") or "alert"))
+                kind = "ongoing" if trigger_info.get("is_first_alert") is False else "first"
+                base_name = f"{stamp}_alert_{severity}_{kind}"
+                if obs_scene:
+                    base_name += f"_{_sanitize_clip_slug(obs_scene)}"
+            else:
+                base_name = f"{stamp}_clip_{_sanitize_clip_slug(user or 'unknown')}"
+            clip_dir = self.clip_subdirectory(is_alert)
             clip_dir.mkdir(parents=True, exist_ok=True)
-            wav_name = f"{stamp}_clip_{slug}.wav"
+            wav_name = f"{base_name}.wav"
             wav_path = clip_dir / wav_name
-            meta_path = clip_dir / f"{stamp}_clip_{slug}.meta.json"
+            meta_path = clip_dir / f"{base_name}.meta.json"
 
             pcm = np.clip(audio, -1.0, 1.0)
             pcm16 = (pcm * 32767.0).astype(np.int16)
@@ -316,7 +413,7 @@ class DetectorRuntime:
             metadata = {
                 "clip_version": 1,
                 "created_at_utc": timestamp.isoformat().replace("+00:00", "Z"),
-                "requester_twitch_name": str(user or "").strip() or "unknown",
+                "requester_twitch_name": str(user or "").strip() or ("alert" if is_alert else "unknown"),
                 "request_channel": str(self.settings.twitch_channel or "").strip(),
                 "command_source": source,
                 "clip_file": wav_name,
@@ -338,6 +435,14 @@ class DetectorRuntime:
                 },
                 "reviews": [],
             }
+            if is_alert:
+                metadata["alert"] = {
+                    key: value
+                    for key, value in trigger_info.items()
+                    if isinstance(value, (str, int, float, bool, list)) or value is None
+                }
+            if obs_scene:
+                metadata["obs_scene"] = obs_scene
             meta_path.write_text(json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8")
         except Exception as exc:
             message = f"Clip save failed: {exc}"
@@ -355,7 +460,11 @@ class DetectorRuntime:
             return False, message
 
         with self.lock:
-            self._last_clip_capture_at = created_ts
+            if not is_alert:
+                self._last_clip_capture_at = created_ts
+            self.last_clip_path = wav_path
+        if is_alert:
+            self._prune_alert_clips(clip_dir)
 
         self.emit(
             "clip.captured",
@@ -364,6 +473,8 @@ class DetectorRuntime:
             wav_path=str(wav_path),
             meta_path=str(meta_path),
             seconds=metadata["clip_seconds"],
+            severity=trigger_info.get("severity"),
+            obs_scene=obs_scene,
         )
         self.file_logger.log(
             "info",
